@@ -1,0 +1,24 @@
+{
+  "format": "hezi.book",
+  "version": 1,
+  "title": "我的诗文小集",
+  "author": "佚名 编",
+  "source": "公版示例",
+  "description": "这是一个可直接导入「鹤字」的书库模板。",
+  "articles": [
+    {
+      "id": "chunxiao",
+      "title": "春晓",
+      "author": "孟浩然",
+      "source": "《全唐诗》",
+      "text": "春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。"
+    },
+    {
+      "id": "jingyesi",
+      "title": "静夜思",
+      "author": "李白",
+      "source": "《全唐诗》",
+      "text": "床前明月光，疑是地上霜。举头望明月，低头思故乡。"
+    }
+  ]
+}

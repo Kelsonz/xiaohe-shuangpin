@@ -9,6 +9,7 @@ import {
   getLevelChars,
 } from './data.js';
 import { EXTRA_CHARACTERS } from './data-extended.js';
+import { GUWEN_BOOK, GUWEN_EXTRA_CHARS } from './guwen.js';
 
 /* =========================================================
    Constants & tiny helpers
@@ -18,9 +19,13 @@ const STORAGE_KEY = 'hezi-xiaohe-practice-v1';
 const SESSION_SIZE = 50;
 const MAX_LEVEL = LEVELS.length;
 const TEXT_PAGE_SIZE = SESSION_SIZE;
+const TEXT_PAGE_SIZES = [10, 20, 30, 50, 100];
 const TEXT_SOFT_LIMIT = 2000;
 const TEXT_HARD_LIMIT = 5000;
 const TEXT_FILE_MAX_BYTES = 1024 * 1024;
+const BOOK_FORMAT = 'hezi.book';
+const BOOK_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const BOOK_MAX_ARTICLES = 500;
 const ALL_CHARACTERS = [
   ...CHARACTERS,
   ...EXTRA_CHARACTERS.map(([char, pinyin, code, cum], index) => ({
@@ -34,7 +39,18 @@ const ALL_CHARACTERS = [
   })),
 ];
 const FULL_TOTAL_CHARS = ALL_CHARACTERS.length;
-const CHAR_BY_CHAR = new Map(ALL_CHARACTERS.map((item) => [item.char, item]));
+const GUWEN_EXTRA_BY_CHAR = new Map(GUWEN_EXTRA_CHARS.map((item) => [item.char, {
+  ...item,
+  rank: null,
+  alts: [],
+  altPinyin: [],
+  cum: 100,
+  supplemental: true,
+}]));
+const CHAR_BY_CHAR = new Map([
+  ...ALL_CHARACTERS.map((item) => [item.char, item]),
+  ...GUWEN_EXTRA_BY_CHAR,
+]);
 const INITIAL_KEY_BY_PINYIN = {};
 const FINAL_KEY_BY_PINYIN = {};
 for (const [letter, info] of Object.entries(KEY_MAP)) {
@@ -219,6 +235,7 @@ function defaultState() {
     customRange: null,
     customOffset: 0,
     customText: null,
+    books: [],
     settings: {
       hints: true,
       sound: false,
@@ -241,6 +258,7 @@ function loadState() {
       sessions: Array.isArray(saved.sessions) ? saved.sessions : [],
       keyErrors: saved.keyErrors && typeof saved.keyErrors === 'object' ? saved.keyErrors : {},
       extraCharStats: saved.extraCharStats && typeof saved.extraCharStats === 'object' ? saved.extraCharStats : {},
+      books: Array.isArray(saved.books) ? saved.books.filter((book) => book && typeof book === 'object' && Array.isArray(book.articles)) : [],
       settings: {
         ...fallback.settings,
         ...(saved.settings && typeof saved.settings === 'object' ? saved.settings : {}),
@@ -358,6 +376,7 @@ let lastAutoSaveAt = 0;
 let audioContext = null;
 let compositionWarned = false;
 let textDraftSourceName = '';
+let textDraftBook = null;
 let textValidateTimer = null;
 const restoredNotice = Boolean(restoredSession && (restoredSession.index > 0 || restoredSession.started));
 
@@ -629,13 +648,14 @@ function startCustomSession(range, offset = 0) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function startTextPractice({ text, sourceName = '粘贴文本', hints = true, zen = false, pageIndex = 0 }) {
+function startTextPractice({ text, sourceName = '粘贴文本', pageSize = TEXT_PAGE_SIZE, pageSummary = false, hintLevel = 'keyboard', zen = false, pageIndex = 0, bookId = null, bookTitle = null, articleId = null, articleTitle = null }) {
   const cleaned = cleanText(text);
   if (!cleaned) {
     showToast('请先粘贴文本或上传 .txt 文件。', 'accent');
     return;
   }
-  const data = buildTextData(cleaned);
+  const normalizedPageSize = normalizeTextPageSize(pageSize);
+  const data = buildTextData(cleaned, normalizedPageSize);
   if (!data.targetCount) {
     showToast('文本中没有找到可练习的汉字。', 'accent');
     return;
@@ -649,8 +669,14 @@ function startTextPractice({ text, sourceName = '粘贴文本', hints = true, ze
     text: cleaned,
     sourceName: String(sourceName || '粘贴文本').slice(0, 120),
     pageIndex: clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1),
-    hints: hints !== false,
+    pageSize: normalizedPageSize,
+    pageSummary: Boolean(pageSummary),
+    hintLevel: ['off', 'keys', 'keyboard'].includes(hintLevel) ? hintLevel : 'keyboard',
     zen: Boolean(zen),
+    bookId: bookId || null,
+    bookTitle: bookTitle || null,
+    articleId: articleId || null,
+    articleTitle: articleTitle || null,
   };
   state.mode = 'text';
   const nextSession = createTextSession(state.customText.pageIndex);
@@ -669,7 +695,7 @@ function startTextPractice({ text, sourceName = '粘贴文本', hints = true, ze
 
 function startTextPage(pageIndex) {
   if (!state.customText?.text) return;
-  const data = buildTextData(state.customText.text);
+  const data = buildTextData(state.customText.text, state.customText.pageSize);
   if (!data.pages.length) return;
   const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
   pauseSession();
@@ -686,11 +712,15 @@ function startTextPage(pageIndex) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function toggleTextHints() {
+function cycleTextHintLevel() {
   if (!session || session.mode !== 'text' || !state.customText) return;
-  state.customText.hints = !state.customText.hints;
+  const order = ['keyboard', 'keys', 'off'];
+  const current = textHintLevelNow();
+  const next = order[(order.indexOf(current) + 1) % order.length];
+  state.customText.hintLevel = next;
   saveState();
   render();
+  showToast(`提示：${textHintLabel(next)}`);
 }
 
 function toggleTextZen() {
@@ -726,8 +756,23 @@ function currentCode() {
   return session?.activeCode || currentChar()?.code || '';
 }
 
+function textHintLevelNow() {
+  const level = state.customText?.hintLevel;
+  if (['off', 'keys', 'keyboard'].includes(level)) return level;
+  return state.customText?.hints === false ? 'off' : 'keyboard';
+}
+
+function textHintLabel(level = textHintLevelNow()) {
+  return level === 'keyboard' ? '键盘提示' : level === 'keys' ? '键位提示' : '关闭';
+}
+
 function hintsOn() {
-  if (session?.mode === 'text') return state.customText?.hints !== false;
+  if (session?.mode === 'text') return textHintLevelNow() !== 'off';
+  return Boolean(state.settings.hints);
+}
+
+function keyboardHintsOn() {
+  if (session?.mode === 'text') return textHintLevelNow() === 'keyboard';
   return Boolean(state.settings.hints);
 }
 
@@ -747,6 +792,11 @@ function cleanText(value) {
     .replace(/\r\n?/g, '\n')
     .replace(/\u0000/g, '')
     .trim();
+}
+
+function normalizeTextPageSize(value) {
+  const size = Math.round(Number(value));
+  return TEXT_PAGE_SIZES.includes(size) ? size : TEXT_PAGE_SIZE;
 }
 
 function buildTextTokens(text) {
@@ -771,7 +821,7 @@ function buildTextTokens(text) {
   return tokens;
 }
 
-function buildTextPages(text) {
+function buildTextPages(text, pageSize = TEXT_PAGE_SIZE) {
   const tokens = buildTextTokens(text);
   const rawPages = [];
   let current = [];
@@ -779,7 +829,7 @@ function buildTextPages(text) {
 
   for (const token of tokens) {
     if (token.type === 'target') {
-      if (count >= TEXT_PAGE_SIZE) {
+      if (count >= pageSize) {
         rawPages.push(current);
         current = [];
         count = 0;
@@ -804,8 +854,8 @@ function buildTextPages(text) {
   });
 }
 
-function buildTextData(text) {
-  const pages = buildTextPages(text);
+function buildTextData(text, pageSize = TEXT_PAGE_SIZE) {
+  const pages = buildTextPages(text, pageSize);
   let targetCount = 0;
   let unsupportedCount = 0;
   for (const page of pages) targetCount += page.targets.length;
@@ -819,20 +869,32 @@ function sanitizeCustomText(value) {
   if (!value || typeof value !== 'object' || typeof value.text !== 'string') return null;
   const text = cleanText(value.text);
   if (!text) return null;
-  const data = buildTextData(text);
+  const pageSize = normalizeTextPageSize(value.pageSize);
+  const data = buildTextData(text, pageSize);
   if (!data.pages.length || !data.targetCount) return null;
+  const hintLevel = ['off', 'keys', 'keyboard'].includes(value.hintLevel)
+    ? value.hintLevel
+    : value.hints === false
+      ? 'off'
+      : 'keyboard';
   return {
     text,
     sourceName: String(value.sourceName || '粘贴文本').slice(0, 120),
     pageIndex: clamp(Math.round(Number(value.pageIndex)) || 0, 0, Math.max(data.pages.length - 1, 0)),
-    hints: value.hints !== false,
+    pageSize,
+    pageSummary: Boolean(value.pageSummary),
+    hintLevel,
     zen: Boolean(value.zen),
+    bookId: typeof value.bookId === 'string' && value.bookId ? value.bookId : null,
+    bookTitle: typeof value.bookTitle === 'string' && value.bookTitle ? value.bookTitle : null,
+    articleId: typeof value.articleId === 'string' && value.articleId ? value.articleId : null,
+    articleTitle: typeof value.articleTitle === 'string' && value.articleTitle ? value.articleTitle : null,
   };
 }
 
 function createTextSession(pageIndex = 0) {
   if (!state.customText?.text) return null;
-  const data = buildTextData(state.customText.text);
+  const data = buildTextData(state.customText.text, state.customText.pageSize);
   if (!data.pages.length) return null;
   const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
   const page = data.pages[index];
@@ -940,7 +1002,7 @@ function skipChar() {
 
 function recordCharPracticeStats(chars, errorMap) {
   for (const char of chars) {
-    if (char.rank <= CHARACTERS.length) {
+    if (Number.isFinite(char.rank) && char.rank <= CHARACTERS.length) {
       const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
       const ownerStat = getLevelStat(ownerLevel);
       const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
@@ -1057,6 +1119,10 @@ function finishSession() {
     textSourceName: isText ? session.textSourceName : null,
     textPageIndex: isText ? session.textPageIndex : null,
     textPageCount: isText ? session.textPageCount : null,
+    bookId: isText ? (state.customText?.bookId || null) : null,
+    bookTitle: isText ? (state.customText?.bookTitle || null) : null,
+    articleId: isText ? (state.customText?.articleId || null) : null,
+    articleTitle: isText ? (state.customText?.articleTitle || null) : null,
     chars: completed,
     cpm,
     accuracy,
@@ -1067,6 +1133,24 @@ function finishSession() {
   };
   state.sessions.unshift(record);
   if (state.sessions.length > 100) state.sessions.length = 100;
+
+  if (isText && !session.textComplete && !state.customText?.pageSummary) {
+    const completedPage = session.textPageIndex + 1;
+    const nextPage = session.nextTextPage;
+    const nextSession = createTextSession(nextPage);
+    if (nextSession) {
+      session = nextSession;
+      lastRenderIndex = -1;
+      view = 'practice';
+      state.mode = 'text';
+      if (state.customText) state.customText.pageIndex = nextPage;
+      saveState();
+      playSound('page');
+      render();
+      showToast(`第 ${completedPage} 页完成 · 自动进入第 ${nextPage + 1} 页`, 'accent');
+      return;
+    }
+  }
 
   saveState();
   playSound('finish');
@@ -1138,6 +1222,9 @@ function playSound(kind) {
     tone(1040, 0.025, 'sine', 0.007, 0.012);
   } else if (kind === 'error') {
     tone(146, 0.11, 'square', 0.018);
+  } else if (kind === 'page') {
+    tone(523.25, 0.12, 'sine', 0.018);
+    tone(659.25, 0.18, 'sine', 0.02, 0.07);
   } else if (kind === 'finish') {
     tone(523.25, 0.18, 'sine', 0.024);
     tone(659.25, 0.18, 'sine', 0.024, 0.1);
@@ -1190,8 +1277,10 @@ function openResetDialog() {
 
 function resetProgress() {
   const settings = { ...state.settings };
+  const books = Array.isArray(state.books) ? [...state.books] : [];
   const fresh = defaultState();
   fresh.settings = settings;
+  fresh.books = books;
   Object.assign(state, fresh);
   levelId = 1;
   session = createSession(1);
@@ -1314,17 +1403,222 @@ function initRangeDialog() {
   });
 }
 
+function setTextSegmented(groupId, attribute, value) {
+  const group = document.getElementById(groupId);
+  if (!group) return;
+  $$(`#${groupId} [${attribute}]`).forEach((button) => {
+    button.classList.toggle('is-active', button.getAttribute(attribute) === value);
+    button.setAttribute('aria-checked', String(button.getAttribute(attribute) === value));
+  });
+}
+
+function getTextDialogPageSize() {
+  const active = $('#textPageSizeGroup [data-text-page-size].is-active');
+  return normalizeTextPageSize(active?.dataset.textPageSize);
+}
+
+function getTextDialogHintLevel() {
+  const active = $('#textHintLevelGroup [data-text-hint-level].is-active');
+  return ['off', 'keys', 'keyboard'].includes(active?.dataset.textHintLevel)
+    ? active.dataset.textHintLevel
+    : (state.settings.hints ? 'keyboard' : 'off');
+}
+
+function getAllBooks() {
+  return [GUWEN_BOOK, ...(Array.isArray(state.books) ? state.books : [])];
+}
+
+function getBookById(id) {
+  return getAllBooks().find((book) => book.id === id) || null;
+}
+
+function normalizeImportedBook(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('不是有效的 JSON 对象。');
+  if (raw.format !== BOOK_FORMAT) throw new Error(`格式标记应为 "${BOOK_FORMAT}"。`);
+  if (raw.version !== undefined && Number(raw.version) !== 1) throw new Error('目前只支持 version: 1 的书库格式。');
+  const title = cleanText(raw.title).slice(0, 120);
+  if (!title) throw new Error('缺少书库标题 title。');
+  if (!Array.isArray(raw.articles) || !raw.articles.length) throw new Error('articles 必须是非空数组。');
+  if (raw.articles.length > BOOK_MAX_ARTICLES) throw new Error(`篇目超过 ${BOOK_MAX_ARTICLES} 篇上限。`);
+
+  const articles = [];
+  let totalChars = 0;
+  raw.articles.forEach((article, index) => {
+    if (!article || typeof article !== 'object') throw new Error(`第 ${index + 1} 篇不是对象。`);
+    const articleTitle = cleanText(article.title).slice(0, 160);
+    const text = cleanText(article.text);
+    if (!articleTitle) throw new Error(`第 ${index + 1} 篇缺少标题 title。`);
+    if (!text) throw new Error(`《${articleTitle}》缺少正文 text。`);
+    const data = buildTextData(text, TEXT_PAGE_SIZE);
+    if (!data.targetCount) throw new Error(`《${articleTitle}》没有可练习的汉字。`);
+    totalChars += text.length;
+    const baseArticleId = String(article.id || `article-${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80);
+    let articleId = baseArticleId || `article-${index + 1}`;
+    let suffix = 2;
+    while (articles.some((item) => item.id === articleId)) {
+      articleId = `${baseArticleId}-${suffix}`;
+      suffix += 1;
+    }
+    articles.push({
+      id: articleId,
+      title: articleTitle,
+      author: cleanText(article.author).slice(0, 80) || fileOrAuthorFallback(raw.author),
+      source: cleanText(article.source).slice(0, 160),
+      text,
+    });
+  });
+  if (totalChars > 500000) throw new Error('书库总字数超过 50 万字上限，请拆分后导入。');
+  const storedChars = (state.books || []).reduce((sum, book) => sum + (book.articles || []).reduce((bookSum, article) => bookSum + String(article.text || '').length, 0), 0);
+  if (storedChars + totalChars > 600000) throw new Error('已导入书库总容量接近上限，请先清理浏览器数据或拆分书库。');
+
+  const baseId = String(raw.id || 'book').replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'book';
+  let bookId = `imported-${baseId}`;
+  let suffix = 2;
+  while (getAllBooks().some((book) => book.id === bookId)) {
+    bookId = `imported-${baseId}-${suffix}`;
+    suffix += 1;
+  }
+
+  return {
+    id: bookId,
+    title,
+    author: cleanText(raw.author).slice(0, 120) || '自定义书库',
+    source: cleanText(raw.source).slice(0, 160),
+    description: cleanText(raw.description).slice(0, 300),
+    builtin: false,
+    articles,
+  };
+}
+
+function fileOrAuthorFallback(value) {
+  return cleanText(value).slice(0, 80) || '佚名';
+}
+
+function populateArticleSelect(bookId, selectedArticleId = '') {
+  const select = $('#textArticleSelect');
+  if (!select) return;
+  const book = getBookById(bookId);
+  if (!book) {
+    select.innerHTML = '<option value="">选择篇目</option>';
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  select.innerHTML = '<option value="">选择篇目</option>' + book.articles.map((article) =>
+    `<option value="${escapeHTML(article.id)}">${escapeHTML(article.title)}${article.author ? ` · ${escapeHTML(article.author)}` : ''}</option>`
+  ).join('');
+  select.value = book.articles.some((article) => article.id === selectedArticleId) ? selectedArticleId : '';
+}
+
+function populateBookSelects(bookId = '', articleId = '') {
+  const select = $('#textBookSelect');
+  if (!select) return;
+  select.innerHTML = '<option value="">自由文本 / 粘贴</option>' + getAllBooks().map((book) =>
+    `<option value="${escapeHTML(book.id)}">${escapeHTML(book.title)}${book.builtin ? '（内置）' : ''}</option>`
+  ).join('');
+  const validBook = getAllBooks().some((book) => book.id === bookId);
+  select.value = validBook ? bookId : '';
+  populateArticleSelect(select.value, articleId);
+}
+
+function loadBookArticleToDraft(book, article) {
+  if (!book || !article) return;
+  const textInput = $('#textInput');
+  if (textInput) textInput.value = article.text;
+  textDraftBook = {
+    bookId: book.id,
+    bookTitle: book.title,
+    articleId: article.id,
+    articleTitle: article.title,
+  };
+  textDraftSourceName = `《${book.title}》· ${article.title}`;
+  const sourceLabel = $('#textSourceName');
+  if (sourceLabel) sourceLabel.textContent = textDraftSourceName;
+  const status = $('#textBookStatus');
+  if (status) status.textContent = `${article.author || ''}${article.author && article.source ? ' · ' : ''}${article.source || ''}`;
+  updateTextValidation();
+}
+
+function clearDraftBookSelection() {
+  textDraftBook = null;
+  const bookSelect = $('#textBookSelect');
+  const articleSelect = $('#textArticleSelect');
+  if (bookSelect) bookSelect.value = '';
+  if (articleSelect) {
+    articleSelect.innerHTML = '<option value="">选择篇目</option>';
+    articleSelect.disabled = true;
+  }
+  const status = $('#textBookStatus');
+  if (status) status.textContent = '';
+}
+
+async function handleBookFile(file) {
+  const status = $('#textBookStatus');
+  if (!file) return;
+  if (file.size > BOOK_FILE_MAX_BYTES) {
+    if (status) status.textContent = '书库文件超过 2 MB。';
+    showToast('书库文件超过 2 MB，请拆分后导入。', 'accent');
+    return;
+  }
+  if (!/\.json$/i.test(file.name) && file.type !== 'application/json') {
+    if (status) status.textContent = '请选择 .json 书库文件。';
+    return;
+  }
+  if ((state.books || []).length >= 30) {
+    if (status) status.textContent = '最多保存 30 个自导入书库。';
+    return;
+  }
+  try {
+    const raw = JSON.parse(await file.text());
+    const book = normalizeImportedBook(raw);
+    state.books = [...(state.books || []), book];
+    saveState();
+    populateBookSelects(book.id);
+    if (book.articles[0]) {
+      populateArticleSelect(book.id, book.articles[0].id);
+      loadBookArticleToDraft(book, book.articles[0]);
+    }
+    if (status) status.textContent = `已导入《${book.title}》· ${book.articles.length} 篇`;
+    showToast(`书库《${book.title}》已导入。`);
+  } catch (error) {
+    const message = error instanceof SyntaxError ? 'JSON 解析失败，请检查文件格式。' : error.message;
+    if (status) status.textContent = message;
+    showToast(message, 'accent');
+  }
+}
+
 function openTextDialog() {
   pauseSession();
   saveState();
   const textInput = $('#textInput');
   if (textInput) textInput.value = state.customText?.text || '';
   textDraftSourceName = state.customText?.sourceName || '';
+  textDraftBook = state.customText?.bookId
+    ? {
+        bookId: state.customText.bookId,
+        bookTitle: state.customText.bookTitle,
+        articleId: state.customText.articleId,
+        articleTitle: state.customText.articleTitle,
+      }
+    : null;
   const sourceLabel = $('#textSourceName');
-  if (sourceLabel) sourceLabel.textContent = textDraftSourceName || '未选择文件';
-  const hintSwitch = $('#textHintSwitch');
+  if (sourceLabel) sourceLabel.textContent = textDraftSourceName || '从书库选择篇目，或直接粘贴';
+  const preferredBook = state.customText
+    ? (textDraftBook?.bookId || '')
+    : GUWEN_BOOK.id;
+  if (preferredBook && !getBookById(preferredBook)) textDraftBook = null;
+  populateBookSelects(preferredBook, textDraftBook?.articleId || '');
+  const bookStatus = $('#textBookStatus');
+  if (bookStatus) {
+    const book = getBookById(preferredBook);
+    bookStatus.textContent = book ? `《${book.title}》· ${book.articles.length} 篇` : '';
+  }
   const zenSwitch = $('#textZenSwitch');
-  if (hintSwitch) hintSwitch.setAttribute('aria-checked', String(state.customText?.hints ?? state.settings.hints));
+  const pageSummarySwitch = $('#textPageSummarySwitch');
+  const hintLevel = state.customText?.hintLevel || (state.settings.hints ? 'keyboard' : 'off');
+  setTextSegmented('textHintLevelGroup', 'data-text-hint-level', hintLevel);
+  setTextSegmented('textPageSizeGroup', 'data-text-page-size', String(state.customText?.pageSize || TEXT_PAGE_SIZE));
+  if (pageSummarySwitch) pageSummarySwitch.setAttribute('aria-checked', String(Boolean(state.customText?.pageSummary)));
   if (zenSwitch) zenSwitch.setAttribute('aria-checked', String(Boolean(state.customText?.zen)));
   const fileInput = $('#textFile');
   if (fileInput) fileInput.value = '';
@@ -1354,7 +1648,8 @@ function updateTextValidation() {
   const applyButton = $('#textApply');
   if (!textInput || !validation) return;
   const text = cleanText(textInput.value);
-  const data = buildTextData(text);
+  const pageSize = getTextDialogPageSize();
+  const data = buildTextData(text, pageSize);
   let stateClass = 'is-ok';
   let message = '';
   let canStart = true;
@@ -1368,7 +1663,7 @@ function updateTextValidation() {
     message = '没有找到可练习的汉字。当前字表覆盖前 9901 个汉字。';
     canStart = false;
   } else {
-    message = `可练习 <b>${data.targetCount}</b> 汉字 · <b>${data.pageCount}</b> 页 · 每页最多 ${TEXT_PAGE_SIZE} 字`;
+    message = `可练习 <b>${data.targetCount}</b> 汉字 · <b>${data.pageCount}</b> 页 · 每页 ${pageSize} 字`;
     if (data.unsupportedCount) {
       message += `<br><span class="text-validation-sub">另有 ${data.unsupportedCount} 个汉字不在前 9901 字表内，会保留显示但自动跳过。</span>`;
     }
@@ -1390,7 +1685,8 @@ function updateTextValidation() {
 function applyTextDialog() {
   const textInput = $('#textInput');
   const text = cleanText(textInput?.value);
-  const data = buildTextData(text);
+  const pageSize = getTextDialogPageSize();
+  const data = buildTextData(text, pageSize);
   if (!text || !data.targetCount) {
     updateTextValidation();
     return;
@@ -1399,15 +1695,22 @@ function applyTextDialog() {
     updateTextValidation();
     return;
   }
-  const hints = $('#textHintSwitch')?.getAttribute('aria-checked') !== 'false';
+  const hintLevel = getTextDialogHintLevel();
   const zen = $('#textZenSwitch')?.getAttribute('aria-checked') === 'true';
+  const pageSummary = $('#textPageSummarySwitch')?.getAttribute('aria-checked') === 'true';
   if (textDialog?.open) textDialog.close();
   startTextPractice({
     text,
     sourceName: textDraftSourceName || '粘贴文本',
-    hints,
+    pageSize,
+    pageSummary,
+    hintLevel,
     zen,
     pageIndex: 0,
+    bookId: textDraftBook?.bookId || null,
+    bookTitle: textDraftBook?.bookTitle || null,
+    articleId: textDraftBook?.articleId || null,
+    articleTitle: textDraftBook?.articleTitle || null,
   });
 }
 
@@ -1433,6 +1736,7 @@ async function handleTextFile(file) {
     const textInput = $('#textInput');
     if (textInput) textInput.value = decoded;
     textDraftSourceName = file.name;
+    clearDraftBookSelection();
     const sourceLabel = $('#textSourceName');
     if (sourceLabel) sourceLabel.textContent = file.name;
     updateTextValidation();
@@ -1452,6 +1756,7 @@ async function pasteFromClipboard() {
     const textInput = $('#textInput');
     if (textInput) textInput.value = text;
     textDraftSourceName = '剪贴板文本';
+    clearDraftBookSelection();
     const sourceLabel = $('#textSourceName');
     if (sourceLabel) sourceLabel.textContent = '剪贴板文本';
     updateTextValidation();
@@ -1468,6 +1773,7 @@ function initTextDialog() {
     textInput.addEventListener('input', scheduleTextValidation);
     textInput.addEventListener('paste', () => {
       textDraftSourceName = '粘贴文本';
+      clearDraftBookSelection();
       const sourceLabel = $('#textSourceName');
       if (sourceLabel) sourceLabel.textContent = '粘贴文本';
     });
@@ -1482,6 +1788,45 @@ function initTextDialog() {
     });
   }
   if ($('#textPasteButton')) $('#textPasteButton').addEventListener('click', pasteFromClipboard);
+  const bookSelect = $('#textBookSelect');
+  const articleSelect = $('#textArticleSelect');
+  const bookFile = $('#textBookFile');
+  if (bookSelect) {
+    bookSelect.addEventListener('change', () => {
+      textDraftBook = null;
+      populateArticleSelect(bookSelect.value);
+      const status = $('#textBookStatus');
+      const book = getBookById(bookSelect.value);
+      if (status) status.textContent = book ? `《${book.title}》· ${book.articles.length} 篇 · 请选择篇目` : '';
+      textDraftSourceName = '自定义文本';
+      const sourceLabel = $('#textSourceName');
+      if (sourceLabel) sourceLabel.textContent = '自定义文本';
+    });
+  }
+  if (articleSelect) {
+    articleSelect.addEventListener('change', () => {
+      const book = getBookById(bookSelect?.value);
+      const article = book?.articles.find((item) => item.id === articleSelect.value);
+      if (book && article) {
+        loadBookArticleToDraft(book, article);
+      } else {
+        textDraftBook = null;
+        textDraftSourceName = '自定义文本';
+        const sourceLabel = $('#textSourceName');
+        if (sourceLabel) sourceLabel.textContent = '自定义文本';
+      }
+    });
+  }
+  if ($('#textImportBook') && bookFile) {
+    $('#textImportBook').addEventListener('click', () => bookFile.click());
+  }
+  if (bookFile) {
+    bookFile.addEventListener('change', () => {
+      const file = bookFile.files?.[0];
+      if (file) handleBookFile(file);
+      bookFile.value = '';
+    });
+  }
   if ($('#textApply')) $('#textApply').addEventListener('click', applyTextDialog);
   if ($('#textResume')) {
     $('#textResume').addEventListener('click', () => {
@@ -1491,7 +1836,18 @@ function initTextDialog() {
       if (!alreadyInText) startTextPage(state.customText.pageIndex);
     });
   }
-  ['#textHintSwitch', '#textZenSwitch'].forEach((selector) => {
+  $$('#textHintLevelGroup [data-text-hint-level]').forEach((button) => {
+    button.addEventListener('click', () => {
+      setTextSegmented('textHintLevelGroup', 'data-text-hint-level', button.dataset.textHintLevel);
+    });
+  });
+  $$('#textPageSizeGroup [data-text-page-size]').forEach((button) => {
+    button.addEventListener('click', () => {
+      setTextSegmented('textPageSizeGroup', 'data-text-page-size', button.dataset.textPageSize);
+      updateTextValidation();
+    });
+  });
+  ['#textPageSummarySwitch', '#textZenSwitch'].forEach((selector) => {
     const button = $(selector);
     if (!button) return;
     button.addEventListener('click', () => {
@@ -2028,7 +2384,7 @@ function renderPracticeView() {
 
         <div class="rail-card">
           <div class="rail-head"><span>字频坐标</span><span>RANK</span></div>
-          <div class="rank-number"><span id="rankNumber">001</span><small>/ ${FULL_TOTAL_CHARS}</small></div>
+          <div class="rank-number"><span id="rankNumber">001</span><small id="rankDenom">/ ${FULL_TOTAL_CHARS}</small></div>
           <div class="rank-track" aria-hidden="true"><i id="rankTrackFill"></i></div>
           <p id="rankCopy">前 1 个高频字，累计覆盖约 4.09% 的现代汉语文本。</p>
         </div>
@@ -2096,8 +2452,9 @@ function syncPractice() {
   if (statusPill) statusPill.classList.toggle('is-idle', !session.started);
   if (statusText) statusText.textContent = session.started ? '练习中' : '等待开始';
   if ($('#cardPosition')) $('#cardPosition').textContent = String(session.index + 1);
-  if ($('#cardRank')) $('#cardRank').textContent = `#${pad3(char.rank)}`;
-  if ($('#charCaption')) $('#charCaption').textContent = `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}`;
+  const hasRank = Number.isFinite(char.rank);
+  if ($('#cardRank')) $('#cardRank').textContent = hasRank ? `#${pad3(char.rank)}` : '补充';
+  if ($('#charCaption')) $('#charCaption').textContent = hasRank ? `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}` : `第 ${session.index + 1} 个 · 古文补充`;
   if (focusChar) focusChar.textContent = char.char;
   if ($('#pinyinText')) $('#pinyinText').textContent = formatPinyinDisplay(displayPinyin);
   if ($('#spellCode')) $('#spellCode').textContent = hintsOn() ? code : '· ·';
@@ -2152,7 +2509,7 @@ function syncPractice() {
   const keys = $$('#practiceKeyboard .keycap');
   keys.forEach((keyEl) => {
     keyEl.classList.remove('is-target', 'is-secondary', 'is-done');
-    if (!hintsOn()) return;
+    if (!keyboardHintsOn()) return;
     const letter = keyEl.dataset.key;
     if (letter === code[position]) {
       keyEl.classList.add('is-target');
@@ -2168,10 +2525,13 @@ function syncPractice() {
   if ($('#liveAccuracy')) $('#liveAccuracy').textContent = `${formatPct(accuracy)}%`;
   if ($('#liveErrors')) $('#liveErrors').textContent = String(session.errors);
 
-  if ($('#rankNumber')) $('#rankNumber').textContent = String(char.rank).padStart(3, '0');
-  if ($('#rankTrackFill')) $('#rankTrackFill').style.width = `${(char.rank / FULL_TOTAL_CHARS) * 100}%`;
+  if ($('#rankNumber')) $('#rankNumber').textContent = hasRank ? String(char.rank).padStart(3, '0') : '补';
+  if ($('#rankDenom')) $('#rankDenom').textContent = hasRank ? `/ ${FULL_TOTAL_CHARS}` : '/ 古文补充';
+  if ($('#rankTrackFill')) $('#rankTrackFill').style.width = hasRank ? `${(char.rank / FULL_TOTAL_CHARS) * 100}%` : '0%';
   if ($('#rankCopy')) {
-    $('#rankCopy').innerHTML = `前 ${char.rank} 个高频字，累计覆盖约 <b>${char.cum.toFixed(2)}%</b> 的现代汉语文本。`;
+    $('#rankCopy').innerHTML = hasRank
+      ? `前 ${char.rank} 个高频字，累计覆盖约 <b>${char.cum.toFixed(2)}%</b> 的现代汉语文本。`
+      : '古文补充字，不在前 9901 字频表内，仅用于自定义文本练习。';
   }
 
   const queue = session.chars.slice(session.index + 1, session.index + 10);
@@ -2221,14 +2581,15 @@ function renderTextPracticeView() {
   const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
   const prevDisabled = session.textPageIndex <= 0;
   const nextDisabled = session.textPageIndex >= pageCount - 1;
-  const textHints = state.customText?.hints !== false;
+  const textHintLevel = textHintLevelNow();
+  const textHints = textHintLevel !== 'off';
 
   return `
     ${renderPageHead({
       eyebrow: '自 定 义 文 本 · CUSTOM TEXT',
       title: '文本练习',
       levelTitle: `第 ${pageNumber} / ${pageCount} 页`,
-      description: '按原文本顺序练习其中的汉字；标点保留显示但不参与输入，字表外的汉字自动跳过。每 50 字自动分为一页。',
+      description: `按原文本顺序练习其中的汉字；标点保留显示但不参与输入，字表外汉字自动跳过。每 ${state.customText?.pageSize || TEXT_PAGE_SIZE} 字分为一页。`,
       routeIcon: 'fileText',
       routeStrong: `${pageNumber} / ${pageCount} 页`,
       routeSmall: `${sourceName} · 全文 ${session.textTotalTargets} 字`,
@@ -2252,7 +2613,10 @@ function renderTextPracticeView() {
         <div class="text-stream-panel">
           <div class="text-stream-head">
             <span>本页文本</span>
-            <span>${sourceName} · 第 ${pageNumber} 页</span>
+            <div class="text-stream-tools">
+              <span>${sourceName} · 第 ${pageNumber} 页</span>
+              <button class="text-change-button" type="button" data-action="text-settings">${icon('fileText')}更换文本</button>
+            </div>
           </div>
           <div class="text-stream" id="textStream" aria-live="off"></div>
         </div>
@@ -2289,6 +2653,7 @@ function renderTextPracticeView() {
           <button class="text-page-button" type="button" data-action="text-page-prev" ${prevDisabled ? 'disabled' : ''}>上一页</button>
           <span id="textPageLabel">第 ${pageNumber} / ${pageCount} 页</span>
           <button class="text-page-button" type="button" data-action="text-page-next" ${nextDisabled ? 'disabled' : ''}>下一页</button>
+          <button class="text-page-mode ${state.customText?.pageSummary ? 'is-on' : ''}" type="button" data-action="toggle-text-pagesummary" title="页末是否显示结算">页末结算：${state.customText?.pageSummary ? '开' : '关'}</button>
         </div>
 
         <div class="keyboard-panel">
@@ -2311,8 +2676,8 @@ function renderTextPracticeView() {
           <button class="action-button ${state.settings.sound ? 'is-on' : ''}" type="button" data-action="sound">
             ${icon(state.settings.sound ? 'volume' : 'volumeOff')}声音
           </button>
-          <button class="action-button ${textHints ? 'is-on' : ''}" type="button" data-action="hints">
-            ${icon(textHints ? 'eye' : 'eyeOff')}提示
+          <button class="action-button ${textHints ? 'is-on' : ''}" type="button" data-action="hints" title="点击切换提示等级">
+            ${icon(textHints ? 'eye' : 'eyeOff')}提示 · ${textHintLabel(textHintLevel)}
           </button>
         </div>
       </section>
@@ -2329,7 +2694,7 @@ function renderTextPracticeView() {
 
         <div class="rail-card">
           <div class="rail-head"><span>字频坐标</span><span>RANK</span></div>
-          <div class="rank-number"><span id="rankNumber">001</span><small>/ ${FULL_TOTAL_CHARS}</small></div>
+          <div class="rank-number"><span id="rankNumber">001</span><small id="rankDenom">/ ${FULL_TOTAL_CHARS}</small></div>
           <div class="rank-track" aria-hidden="true"><i id="rankTrackFill"></i></div>
           <p id="rankCopy">前 1 个高频字，累计覆盖约 4.09% 的现代汉语文本。</p>
         </div>
@@ -2361,7 +2726,8 @@ function renderZenTextPractice() {
   const pageNumber = session.textPageIndex + 1;
   const pageCount = session.textPageCount;
   const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
-  const textHints = state.customText?.hints !== false;
+  const textHintLevel = textHintLevelNow();
+  const textHints = textHintLevel !== 'off';
   return `
     <div class="zen-shell">
       <header class="zen-top">
@@ -2371,7 +2737,7 @@ function renderZenTextPractice() {
         </div>
         <div class="zen-top-actions">
           <span class="zen-source">${sourceName} · 第 ${pageNumber} / ${pageCount} 页</span>
-          <button class="zen-button" type="button" data-action="hints">${icon(textHints ? 'eye' : 'eyeOff')}${textHints ? '提示开' : '提示关'}</button>
+          <button class="zen-button" type="button" data-action="hints">${icon(textHints ? 'eye' : 'eyeOff')}提示 · ${textHintLabel(textHintLevel)}</button>
           <button class="zen-button" type="button" data-action="toggle-text-zen">退出 Zen</button>
         </div>
       </header>
@@ -2393,7 +2759,7 @@ function renderZenTextPractice() {
           <span>错键 <b id="liveErrors">0</b></span>
         </div>
       </main>
-      <footer class="zen-footer">Esc 退出 Zen · 建议使用物理键盘 · 键盘提示${textHints ? '已开启' : '已关闭'}</footer>
+      <footer class="zen-footer">Esc 退出 Zen · 建议使用物理键盘 · ${textHintLabel(textHintLevel)}</footer>
     </div>
   `;
 }
@@ -2431,12 +2797,12 @@ function renderFinishView() {
     const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
     const complete = Boolean(session.textComplete);
     const nextPageIndex = session.nextTextPage ?? pageNumber;
-    const textData = state.customText?.text ? buildTextData(state.customText.text) : null;
+    const textData = state.customText?.text ? buildTextData(state.customText.text, state.customText.pageSize) : null;
     const nextPage = !complete && textData?.pages[nextPageIndex] ? textData.pages[nextPageIndex] : null;
 
     headTitle = '文本练习';
     headLevelTitle = `第 ${pageNumber} / ${pageCount} 页`;
-    headDescription = `本页 ${session.chars.length} 个汉字已完成。文本按每 50 字一页拆分，标点不参与输入。`;
+    headDescription = `本页 ${session.chars.length} 个汉字已完成。文本按每 ${state.customText?.pageSize || TEXT_PAGE_SIZE} 字一页拆分，标点不参与输入。`;
     routeStrong = `${pageNumber} / ${pageCount} 页`;
     routeSmall = `${sourceName} · ${session.textTotalTargets} 字`;
     finishTopline = `TEXT · PAGE ${pageNumber}/${pageCount} · CLEARED`;
@@ -2776,7 +3142,7 @@ function renderCharLookup(meta) {
     <div class="lookup-result-grid">
       <div class="lookup-glyph">${meta.char}</div>
       <div class="lookup-detail">
-        <div class="lookup-kicker">字频 #${pad3(meta.rank)} · ${meta.rank <= CHARACTERS.length ? '核心 500 字' : '扩展字表'} · 累计覆盖 ${Number(meta.cum).toFixed(2)}%</div>
+        <div class="lookup-kicker">${Number.isFinite(meta.rank) ? `字频 #${pad3(meta.rank)} · ${meta.rank <= CHARACTERS.length ? '核心 500 字' : '扩展字表'} · 累计覆盖 ${Number(meta.cum).toFixed(2)}%` : '古文补充字 · 不在前 9901 字频表内'}</div>
         <div class="lookup-pinyin">${formatPinyinDisplay(meta.pinyin)}</div>
         ${lookupBreakdown(analysis, meta.code)}
         ${meta.alts?.length ? `<div class="lookup-alts">多音字也接受 ${altCodes} <span>（${meta.altPinyin.join(' / ')}）</span></div>` : ''}
@@ -3098,22 +3464,28 @@ function renderSessionTable() {
   return `
     <table class="sessions-table">
       <thead>
-        <tr><th>时间</th><th>阶</th><th>速度</th><th>准确率</th><th>错键</th></tr>
+        <tr><th>时间</th><th>内容</th><th>速度</th><th>准确率</th><th>错键</th></tr>
       </thead>
       <tbody>
         ${records.map((record) => {
           const isCustomRecord = record.mode === 'custom';
           const isTextRecord = record.mode === 'text';
           const level = isCustomRecord || isTextRecord ? null : getLevel(record.levelId);
+          const textBookLabel = record.bookTitle && record.articleTitle
+            ? `《${escapeHTML(record.bookTitle)}》· ${escapeHTML(record.articleTitle)}`
+            : escapeHTML(record.textSourceName || '自定义文本');
           const scopeLabel = isTextRecord
-            ? `文本 ${pad2((record.textPageIndex ?? 0) + 1)}/${pad2(record.textPageCount || 1)}`
+            ? textBookLabel
             : isCustomRecord
               ? `自定 ${pad3(record.rangeStart)}–${pad3(record.rangeEnd)}`
               : `${pad2(record.levelId)} ${level.title}`;
+          const scopeTitle = isTextRecord
+            ? `${record.bookTitle && record.articleTitle ? `《${record.bookTitle}》· ${record.articleTitle}` : (record.textSourceName || '自定义文本')} · 第 ${(record.textPageIndex ?? 0) + 1}/${record.textPageCount || 1} 页`
+            : scopeLabel;
           return `
             <tr>
               <td><span class="session-level"><i></i>${formatDate(record.ts)}</span></td>
-              <td>${scopeLabel}</td>
+              <td><span class="session-scope" title="${escapeHTML(scopeTitle)}">${scopeLabel}</span></td>
               <td>${formatCpm(record.cpm)}</td>
               <td>${formatPct(record.accuracy)}%</td>
               <td>${record.errors}</td>
@@ -3122,6 +3494,70 @@ function renderSessionTable() {
         }).join('')}
       </tbody>
     </table>
+  `;
+}
+
+function renderHeatmap() {
+  const weeks = 52;
+  const totals = new Map();
+  for (const record of state.sessions) {
+    if (!record?.ts) continue;
+    const key = dateKey(new Date(record.ts));
+    totals.set(key, (totals.get(key) || 0) + (Number(record.chars) || 0));
+  }
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const mondayOffset = (today.getDay() + 6) % 7;
+  const start = new Date(today);
+  start.setDate(today.getDate() - mondayOffset - (weeks - 1) * 7);
+
+  const days = [];
+  let activeDays = 0;
+  let totalChars = 0;
+  let maxDay = 0;
+  for (let index = 0; index < weeks * 7; index += 1) {
+    const date = new Date(start);
+    date.setDate(start.getDate() + index);
+    const key = dateKey(date);
+    const chars = totals.get(key) || 0;
+    if (chars > 0) activeDays += 1;
+    totalChars += chars;
+    maxDay = Math.max(maxDay, chars);
+    days.push({ date, chars, isFuture: date > today });
+  }
+  const cells = days.map(({ date, chars, isFuture }) => {
+    const level = isFuture || !chars ? 0 : Math.min(4, 1 + Math.floor((chars / Math.max(maxDay, 1)) * 3.99));
+    const label = `${date.getMonth() + 1}月${date.getDate()}日 · ${chars} 字`;
+    return `<span class="heat-cell level-${level} ${isFuture ? 'is-future' : ''}" title="${label}" aria-label="${label}"></span>`;
+  });
+
+  const end = new Date(start);
+  end.setDate(start.getDate() + weeks * 7 - 1);
+  const range = `${start.getFullYear()}.${String(start.getMonth() + 1).padStart(2, '0')} — ${end.getFullYear()}.${String(end.getMonth() + 1).padStart(2, '0')}`;
+
+  return `
+    <section class="stats-card stats-card-full heatmap-card" aria-labelledby="heatmapTitle">
+      <div class="stats-card-head">
+        <div>
+          <h2 id="heatmapTitle">练习热力图</h2>
+          <p>最近 ${weeks} 周 · 每格代表一天的可练习汉字数</p>
+        </div>
+        <span class="mono-label">${range}</span>
+      </div>
+      <div class="heatmap-body">
+        <div class="heatmap-day-labels" aria-hidden="true">
+          <span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
+        </div>
+        <div class="heatmap-grid" role="img" aria-label="最近 ${weeks} 周的每日练习字数热力图">
+          ${cells.join('')}
+        </div>
+      </div>
+      <div class="heatmap-footer">
+        <span class="heatmap-summary">${activeDays ? `活跃 <b>${activeDays}</b> 天 · 共 <b>${totalChars}</b> 字` : '还没有练习记录，完成一组后这里会亮起来。'}</span>
+        <span class="heatmap-scale">少 <i class="heat-cell level-0"></i><i class="heat-cell level-1"></i><i class="heat-cell level-2"></i><i class="heat-cell level-3"></i><i class="heat-cell level-4"></i> 多</span>
+      </div>
+    </section>
   `;
 }
 
@@ -3165,6 +3601,8 @@ function renderStatsView() {
         <p>${todayChars()} 字 · 今日</p>
       </section>
     </div>
+
+    ${renderHeatmap()}
 
     <div class="stats-grid">
       <section class="stats-card">
@@ -3342,7 +3780,7 @@ function handleAppClick(event) {
     } else if (action === 'sound') {
       toggleSound();
     } else if (action === 'hints') {
-      if (session?.mode === 'text') toggleTextHints();
+      if (session?.mode === 'text') cycleTextHintLevel();
       else toggleHints();
     } else if (action === 'range') {
       openRangeDialog();
@@ -3359,6 +3797,13 @@ function handleAppClick(event) {
       }
     } else if (action === 'toggle-text-zen') {
       toggleTextZen();
+    } else if (action === 'toggle-text-pagesummary') {
+      if (session?.mode === 'text' && state.customText) {
+        state.customText.pageSummary = !state.customText.pageSummary;
+        saveState();
+        render();
+        showToast(state.customText.pageSummary ? '页末结算已开启：每页结束会显示结算。' : '页末自动续页已开启：不再中断结算。');
+      }
     } else if (action === 'text-page-prev') {
       if (session?.mode === 'text') startTextPage(session.textPageIndex - 1);
     } else if (action === 'text-page-next') {

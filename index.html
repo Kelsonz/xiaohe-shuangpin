@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="按字频从高到低练习小鹤双拼。500 字十阶、9901 字搜索拆字、自定义范围与文本练习，支持粘贴/上传、分页、键盘提示和 Zen 模式。" />
+  <meta name="description" content="按字频从高到低练习小鹤双拼。500 字十阶、9901 字搜索拆字、自定义范围、古文观止/书库文本练习、可调页长与三档提示、Zen 模式和练习热力图。" />
   <meta name="theme-color" content="#f3efe5" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="鹤字 · 小鹤双拼字频练习" />
-  <meta property="og:description" content="500 字十阶、9901 字搜索拆字、自定义字频范围、粘贴/上传文本练习，支持键盘提示与 Zen 模式。" />
+  <meta property="og:description" content="500 字十阶、9901 字搜索拆字、自定义字频范围、古文观止与自导入书库、可调页长与三档提示、Zen 模式和练习热力图。" />
   <meta property="og:image" content="https://kelsonz.github.io/xiaohe-shuangpin/docs/practice.png" />
   <meta property="og:url" content="https://kelsonz.github.io/xiaohe-shuangpin/" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -75,7 +75,33 @@
       </button>
     </div>
 
-    <p class="text-lead">粘贴一段中文，或上传 UTF-8 / GB18030 编码的 .txt / .md 文件。标点会保留显示但不参与输入。</p>
+    <p class="text-lead">从书库选择篇目，或直接粘贴中文 / 上传 UTF-8、GB18030 编码的 .txt / .md 文件。标点会保留显示但不参与输入。</p>
+
+    <div class="text-library">
+      <div class="text-library-head">
+        <span>书库</span>
+        <span>默认《古文观止》· 可导入自己的书</span>
+      </div>
+      <div class="text-library-row">
+        <label class="text-library-field">
+          <span>书</span>
+          <select id="textBookSelect"></select>
+        </label>
+        <label class="text-library-field">
+          <span>篇目</span>
+          <select id="textArticleSelect" disabled>
+            <option value="">选择篇目</option>
+          </select>
+        </label>
+      </div>
+      <div class="text-library-actions">
+        <input id="textBookFile" type="file" accept=".json,application/json" hidden />
+        <button class="button ghost small" type="button" id="textImportBook">导入书库 JSON</button>
+        <a class="text-help-link" href="examples/book-template.json" download>下载书库模板</a>
+        <a class="text-help-link" href="examples/hezi-book.schema.json" download>格式 Schema</a>
+        <span class="text-book-status" id="textBookStatus"></span>
+      </div>
+    </div>
 
     <div class="text-source-actions">
       <input id="textFile" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden />
@@ -91,10 +117,34 @@
     <div class="text-options">
       <div class="text-option-row">
         <div>
-          <strong>键盘提示</strong>
-          <p>显示下一键、拼音编码和虚拟键盘高亮。</p>
+          <strong>提示等级</strong>
+          <p>「键位提示」显示拼音和两键编码；「键盘提示」再高亮虚拟键盘上的下一键。</p>
         </div>
-        <button class="switch" type="button" id="textHintSwitch" role="switch" aria-checked="true"><span></span></button>
+        <div class="text-segmented" id="textHintLevelGroup" role="radiogroup" aria-label="提示等级">
+          <button type="button" data-text-hint-level="off">关闭</button>
+          <button type="button" data-text-hint-level="keys">键位提示</button>
+          <button type="button" data-text-hint-level="keyboard">键盘提示</button>
+        </div>
+      </div>
+      <div class="text-option-row">
+        <div>
+          <strong>每页字数</strong>
+          <p>文本按这个数量自动分页，最后一页可以更短。</p>
+        </div>
+        <div class="text-segmented" id="textPageSizeGroup" role="radiogroup" aria-label="每页字数">
+          <button type="button" data-text-page-size="10">10</button>
+          <button type="button" data-text-page-size="20">20</button>
+          <button type="button" data-text-page-size="30">30</button>
+          <button type="button" data-text-page-size="50">50</button>
+          <button type="button" data-text-page-size="100">100</button>
+        </div>
+      </div>
+      <div class="text-option-row">
+        <div>
+          <strong>页末结算</strong>
+          <p>关闭时自动进入下一页；开启时每页结束显示结算，再手动继续。</p>
+        </div>
+        <button class="switch" type="button" id="textPageSummarySwitch" role="switch" aria-checked="false"><span></span></button>
       </div>
       <div class="text-option-row">
         <div>
@@ -105,7 +155,7 @@
       </div>
     </div>
 
-    <p class="text-limit-note">每 50 个可练习汉字自动分为一页。建议每次不超过 2000 字；最多 5000 字，超出请分批处理。</p>
+    <p class="text-limit-note">默认每页 50 字，可改为 10–100 字。建议每次不超过 2000 字；最多 5000 字，超出请分批处理。</p>
 
     <div class="modal-actions text-modal-actions">
       <button class="button ghost" type="button" id="textResume" hidden>继续上次</button>
@@ -181,7 +231,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </div>
-    <p class="reset-copy">这会删除 10 阶解锁记录、每字统计和所有历史成绩。操作无法撤销。</p>
+    <p class="reset-copy">这会删除 10 阶解锁记录、每字统计和所有历史成绩；已导入的书库会保留。操作无法撤销。</p>
     <div class="modal-actions">
       <button class="button ghost" type="button" data-close-dialog="resetDialog">保留进度</button>
       <button class="button danger" type="button" id="confirmReset">确认清除</button>
