@@ -1,5 +1,7 @@
 # 鹤字 · 小鹤双拼字频练习
 
+**在线体验：<https://kelsonz.github.io/xiaohe-shuangpin/>**
+
 一个模仿 [keybr.com](https://www.keybr.com/) 核心练习循环的中文双拼练习站：以现代汉语**单字字频**从高到低排序，分 10 阶练完最高频的 500 个汉字。
 
 ![练习界面](docs/practice.png)
@@ -100,7 +102,7 @@ python3 -m http.server 4173
 
 本项目没有构建步骤，仓库根目录就是站点根目录。
 
-1. 在 GitHub 新建仓库，建议命名为 `xiaohe`。
+1. 在 GitHub 新建仓库，建议命名为 `xiaohe-shuangpin`。
 2. 将本项目目录中的文件放到仓库根目录，推送到 `main` 分支。
 3. 打开仓库 `Settings → Pages → Build and deployment`，把 `Source` 设为 **GitHub Actions**。
 4. 推送后，`.github/workflows/pages.yml` 会自动发布站点。
@@ -111,7 +113,7 @@ python3 -m http.server 4173
 https://<你的 GitHub 用户名>.github.io/<仓库名>/
 ```
 
-例如仓库名为 `xiaohe` 时：`https://<你的 GitHub 用户名>.github.io/xiaohe/`。
+当前仓库的发布地址：`https://kelsonz.github.io/xiaohe-shuangpin/`。
 
 首次发布前，建议补充一个 `LICENSE`（例如 MIT），并在仓库右侧添加 About 描述、主页链接和截图。当前项目未预设开源协议，请按你的发布意愿选择。
 
