@@ -5,10 +5,10 @@ import {
   ZERO_INITIALS,
   CHARACTERS,
   SOURCE,
-  TOTAL_CHARS,
   getLevel,
   getLevelChars,
 } from './data.js';
+import { EXTRA_CHARACTERS } from './data-extended.js';
 
 /* =========================================================
    Constants & tiny helpers
@@ -17,7 +17,27 @@ import {
 const STORAGE_KEY = 'hezi-xiaohe-practice-v1';
 const SESSION_SIZE = 50;
 const MAX_LEVEL = LEVELS.length;
-const CHAR_BY_CHAR = new Map(CHARACTERS.map((item) => [item.char, item]));
+const ALL_CHARACTERS = [
+  ...CHARACTERS,
+  ...EXTRA_CHARACTERS.map(([char, pinyin, code, cum], index) => ({
+    rank: CHARACTERS.length + index + 1,
+    char,
+    pinyin,
+    code,
+    alts: [],
+    altPinyin: [],
+    cum,
+  })),
+];
+const FULL_TOTAL_CHARS = ALL_CHARACTERS.length;
+const CHAR_BY_CHAR = new Map(ALL_CHARACTERS.map((item) => [item.char, item]));
+const INITIAL_KEY_BY_PINYIN = {};
+const FINAL_KEY_BY_PINYIN = {};
+for (const [letter, info] of Object.entries(KEY_MAP)) {
+  if (info.initial) INITIAL_KEY_BY_PINYIN[info.initial] = letter;
+  for (const final of info.finals) FINAL_KEY_BY_PINYIN[final.replace(/ü/g, 'v')] = letter;
+}
+const ZERO_CODE_BY_PINYIN = Object.fromEntries(ZERO_INITIALS.map((item) => [item.pinyin, item.code]));
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
@@ -48,6 +68,10 @@ function formatPct(value) {
 
 function formatFinal(final) {
   return String(final).replace(/v/g, 'ü');
+}
+
+function formatPinyinDisplay(pinyin) {
+  return String(pinyin || '').replace(/v/g, 'ü');
 }
 
 function splitPinyin(pinyin) {
@@ -161,6 +185,8 @@ const ICON_PATHS = {
     '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
   sliders:
     '<path d="M4 7h7M15 7h5M4 17h4M12 17h8"/><circle cx="13" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+  search:
+    '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
 };
 
 function icon(name, className = '') {
@@ -180,6 +206,7 @@ function defaultState() {
     levels: {},
     sessions: [],
     keyErrors: {},
+    extraCharStats: {},
     view: 'practice',
     resume: null,
     mode: 'level',
@@ -206,6 +233,7 @@ function loadState() {
       levels: saved.levels && typeof saved.levels === 'object' ? saved.levels : {},
       sessions: Array.isArray(saved.sessions) ? saved.sessions : [],
       keyErrors: saved.keyErrors && typeof saved.keyErrors === 'object' ? saved.keyErrors : {},
+      extraCharStats: saved.extraCharStats && typeof saved.extraCharStats === 'object' ? saved.extraCharStats : {},
       settings: {
         ...fallback.settings,
         ...(saved.settings && typeof saved.settings === 'object' ? saved.settings : {}),
@@ -320,8 +348,8 @@ function normalizeRange(range) {
   const start = Math.round(Number(range.start));
   const end = Math.round(Number(range.end));
   if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-  const low = clamp(start, 1, TOTAL_CHARS);
-  const high = clamp(end, 1, TOTAL_CHARS);
+  const low = clamp(start, 1, FULL_TOTAL_CHARS);
+  const high = clamp(end, 1, FULL_TOTAL_CHARS);
   return low <= high ? { start: low, end: high } : { start: high, end: low };
 }
 
@@ -369,7 +397,7 @@ function createCustomSession(range, offset = 0) {
   const safeOffset = clamp(Math.round(Number(offset)) || 0, 0, Math.max(span - 1, 0));
   const startIndex = normalized.start - 1 + safeOffset;
   const endIndex = Math.min(normalized.end, startIndex + SESSION_SIZE);
-  const chars = CHARACTERS.slice(startIndex, endIndex).map((item) => ({ ...item }));
+  const chars = ALL_CHARACTERS.slice(startIndex, endIndex).map((item) => ({ ...item }));
   return buildSession(chars, {
     mode: 'custom',
     levelId: null,
@@ -715,12 +743,20 @@ function finishSession() {
     state.customOffset = session.nextCustomOffset;
 
     for (const char of session.chars) {
-      const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
-      const ownerStat = getLevelStat(ownerLevel);
-      const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
-      stat.seen += 1;
-      stat.errors += session.charErrorMap[char.char] || 0;
-      ownerStat.charStats[char.char] = stat;
+      if (char.rank <= CHARACTERS.length) {
+        const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
+        const ownerStat = getLevelStat(ownerLevel);
+        const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
+        stat.seen += 1;
+        stat.errors += session.charErrorMap[char.char] || 0;
+        ownerStat.charStats[char.char] = stat;
+      } else {
+        if (!state.extraCharStats || typeof state.extraCharStats !== 'object') state.extraCharStats = {};
+        const stat = state.extraCharStats[char.char] || { seen: 0, errors: 0 };
+        stat.seen += 1;
+        stat.errors += session.charErrorMap[char.char] || 0;
+        state.extraCharStats[char.char] = stat;
+      }
     }
 
     recordRange = {
@@ -947,9 +983,9 @@ function updateRangePreview() {
   if (!startInput || !endInput || !summary || !preview) return;
   const rawStart = Number(startInput.value);
   const rawEnd = Number(endInput.value);
-  const valid = Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawStart >= 1 && rawStart <= TOTAL_CHARS && rawEnd >= 1 && rawEnd <= TOTAL_CHARS;
+  const valid = Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawStart >= 1 && rawStart <= FULL_TOTAL_CHARS && rawEnd >= 1 && rawEnd <= FULL_TOTAL_CHARS;
   if (!valid) {
-    summary.innerHTML = '<span class="range-summary-bad">请输入 1–500 之间的字频序号。</span>';
+    summary.innerHTML = '<span class="range-summary-bad">请输入 1–9901 之间的字频序号。</span>';
     preview.innerHTML = '';
     if (error) error.hidden = true;
     $$('.range-preset').forEach((button) => button.classList.remove('is-active'));
@@ -958,10 +994,10 @@ function updateRangePreview() {
   const range = normalizeRange({ start: rawStart, end: rawEnd });
   const count = range.end - range.start + 1;
   const groups = Math.max(1, Math.ceil(count / SESSION_SIZE));
-  const first = CHARACTERS[range.start - 1];
-  const last = CHARACTERS[range.end - 1];
+  const first = ALL_CHARACTERS[range.start - 1];
+  const last = ALL_CHARACTERS[range.end - 1];
   summary.innerHTML = `将练习 <b>${count}</b> 字 · <b>${groups}</b> 组 · 从「${first.char}」（#${pad3(first.rank)}）到「${last.char}」（#${pad3(last.rank)}）`;
-  const slice = CHARACTERS.slice(range.start - 1, Math.min(range.end, range.start - 1 + 14));
+  const slice = ALL_CHARACTERS.slice(range.start - 1, Math.min(range.end, range.start - 1 + 14));
   preview.innerHTML = slice.map((item) => `<span class="range-preview-char">${item.char}</span>`).join('')
     + (count > 14 ? `<span class="range-preview-more">+${count - 14}</span>` : '');
   if (error) error.hidden = true;
@@ -976,10 +1012,10 @@ function applyRangeSelection() {
   const error = $('#rangeError');
   const rawStart = Number(startInput?.value);
   const rawEnd = Number(endInput?.value);
-  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd) || rawStart < 1 || rawStart > TOTAL_CHARS || rawEnd < 1 || rawEnd > TOTAL_CHARS) {
+  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd) || rawStart < 1 || rawStart > FULL_TOTAL_CHARS || rawEnd < 1 || rawEnd > FULL_TOTAL_CHARS) {
     if (error) {
       error.hidden = false;
-      error.textContent = `请输入 1–${TOTAL_CHARS} 之间的字频序号。`;
+      error.textContent = `请输入 1–${FULL_TOTAL_CHARS} 之间的字频序号。`;
     }
     return;
   }
@@ -1008,6 +1044,16 @@ function initRangeDialog() {
       if (!Number.isFinite(start) || !Number.isFinite(end)) return;
       if (startInput) startInput.value = String(start);
       if (endInput) endInput.value = String(end);
+      updateRangePreview();
+    });
+  });
+  $$('[data-range-step]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const step = Number(button.dataset.rangeStep) || 0;
+      if (!step || !endInput) return;
+      const current = Number(endInput.value);
+      const base = Number.isFinite(current) ? current : 0;
+      endInput.value = String(clamp(base + step, 1, FULL_TOTAL_CHARS));
       updateRangePreview();
     });
   });
@@ -1106,6 +1152,16 @@ function allCharStats() {
         meta: CHAR_BY_CHAR.get(char),
       });
     }
+  }
+  for (const [char, stat] of Object.entries(state.extraCharStats || {})) {
+    if (!stat) continue;
+    rows.push({
+      char,
+      seen: Number(stat.seen) || 0,
+      errors: Number(stat.errors) || 0,
+      levelId: null,
+      meta: CHAR_BY_CHAR.get(char),
+    });
   }
   return rows;
 }
@@ -1223,7 +1279,7 @@ function renderSidebar() {
           : activeLevel
             ? `当前：第 ${pad2(activeLevel.id)} 阶 · ${activeLevel.title}`
             : '从最高频的 50 个字开始'}</p>
-        <p class="sidebar-note">字频 500 · 小鹤双拼 · 本地保存</p>
+        <p class="sidebar-note">词频 ${FULL_TOTAL_CHARS} · 十阶 500 · 本地保存</p>
       </div>
     </aside>
   `;
@@ -1498,7 +1554,7 @@ function renderPracticeView() {
 
         <div class="rail-card">
           <div class="rail-head"><span>字频坐标</span><span>RANK</span></div>
-          <div class="rank-number"><span id="rankNumber">001</span><small>/ 500</small></div>
+          <div class="rank-number"><span id="rankNumber">001</span><small>/ ${FULL_TOTAL_CHARS}</small></div>
           <div class="rank-track" aria-hidden="true"><i id="rankTrackFill"></i></div>
           <p id="rankCopy">前 1 个高频字，累计覆盖约 4.09% 的现代汉语文本。</p>
         </div>
@@ -1538,7 +1594,7 @@ function syncPractice() {
   if ($('#cardRank')) $('#cardRank').textContent = `#${pad3(char.rank)}`;
   if ($('#charCaption')) $('#charCaption').textContent = `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}`;
   if (focusChar) focusChar.textContent = char.char;
-  if ($('#pinyinText')) $('#pinyinText').textContent = displayPinyin;
+  if ($('#pinyinText')) $('#pinyinText').textContent = formatPinyinDisplay(displayPinyin);
   if ($('#spellCode')) $('#spellCode').textContent = state.settings.hints ? code : '· ·';
   if (progressFill) progressFill.style.width = `${(session.index / session.chars.length) * 100}%`;
   if (timer) timer.textContent = formatDuration(getElapsed());
@@ -1575,7 +1631,7 @@ function syncPractice() {
     slot.keyEl.textContent = state.settings.hints ? code[slot.index] : '?';
   });
 
-  if ($('#slotPreviewText')) $('#slotPreviewText').textContent = displayPinyin;
+  if ($('#slotPreviewText')) $('#slotPreviewText').textContent = formatPinyinDisplay(displayPinyin);
 
   const hint = $('#typingHint');
   if (hint) {
@@ -1608,7 +1664,7 @@ function syncPractice() {
   if ($('#liveErrors')) $('#liveErrors').textContent = String(session.errors);
 
   if ($('#rankNumber')) $('#rankNumber').textContent = String(char.rank).padStart(3, '0');
-  if ($('#rankTrackFill')) $('#rankTrackFill').style.width = `${(char.rank / TOTAL_CHARS) * 100}%`;
+  if ($('#rankTrackFill')) $('#rankTrackFill').style.width = `${(char.rank / FULL_TOTAL_CHARS) * 100}%`;
   if ($('#rankCopy')) {
     $('#rankCopy').innerHTML = `前 ${char.rank} 个高频字，累计覆盖约 <b>${char.cum.toFixed(2)}%</b> 的现代汉语文本。`;
   }
@@ -1617,7 +1673,7 @@ function syncPractice() {
   const queueEl = $('#queueChars');
   if (queueEl) {
     queueEl.innerHTML = queue.length
-      ? queue.map((item) => `<span class="queue-char" title="字频 #${pad3(item.rank)} · ${item.pinyin} · ${item.code}">${item.char}</span>`).join('')
+      ? queue.map((item) => `<span class="queue-char" title="字频 #${pad3(item.rank)} · ${formatPinyinDisplay(item.pinyin)} · ${item.code}">${item.char}</span>`).join('')
       : `<span class="queue-end">${session.mode === 'custom' ? '本组最后一字' : '本阶最后一字'}</span>`;
   }
 
@@ -1627,7 +1683,7 @@ function syncPractice() {
       tipLines.innerHTML = '<div class="tip-line"><b>提示已关闭</b><span>凭记忆输入</span></div>';
     } else if (!initial) {
       tipLines.innerHTML = `
-        <div class="tip-line"><b>零声母</b><span>${displayPinyin}</span><span class="arrow">·</span><span>首键</span><kbd>${code[0]}</kbd></div>
+        <div class="tip-line"><b>零声母</b><span>${formatPinyinDisplay(displayPinyin)}</span><span class="arrow">·</span><span>首键</span><kbd>${code[0]}</kbd></div>
         <div class="tip-line"><b>韵母键</b><span>${finalDisplay}</span><span class="arrow">→</span><kbd>${code[1]}</kbd></div>
       `;
     } else {
@@ -1678,8 +1734,8 @@ function renderFinishView() {
 
   if (isCustom) {
     const { range, span, groupNumber, groupCount } = customInfo;
-    const startChar = CHARACTERS[range.start - 1];
-    const endChar = CHARACTERS[range.end - 1];
+    const startChar = ALL_CHARACTERS[range.start - 1];
+    const endChar = ALL_CHARACTERS[range.end - 1];
     const completedRange = Boolean(session.rangeCompleted);
     const nextOffset = session.nextCustomOffset ?? state.customOffset;
     const nextStart = range.start + nextOffset;
@@ -1701,7 +1757,7 @@ function renderFinishView() {
 
     if (!completedRange) {
       previewLabel = '下一组预览';
-      previewChars = CHARACTERS.slice(nextStart - 1, nextStart - 1 + 9);
+      previewChars = ALL_CHARACTERS.slice(nextStart - 1, nextStart - 1 + 9);
       actions = `
         <button class="button primary" type="button" data-action="next-custom">继续下一组 ${icon('arrow')}</button>
         <button class="button ghost" type="button" data-action="replay">再练本组</button>
@@ -1820,7 +1876,7 @@ function exampleMarkup(example, label) {
     <div class="example-line">
       <span class="example-char">${example.char}</span>
       <span class="example-copy">
-        <b>${example.pinyin} · ${label}</b>
+        <b>${formatPinyinDisplay(example.pinyin)} · ${label}</b>
         <small>字频 #${pad3(example.rank)}</small>
       </span>
       <span class="example-code">${example.code}</span>
@@ -1871,6 +1927,207 @@ function renderKeyDetail(letter) {
   `;
 }
 
+function escapeHTML(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[char]);
+}
+
+function normalizePinyinQuery(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[ǖǘǚǜ]/g, 'v')
+    .replace(/ü/g, 'v')
+    .replace(/ü/g, 'v')
+    .replace(/[0-5]/g, '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/u:/g, 'v')
+    .replace(/[^a-zv]/g, '');
+}
+
+function analyzePinyin(value) {
+  const pinyin = normalizePinyinQuery(value);
+  if (!pinyin) return null;
+  if (ZERO_CODE_BY_PINYIN[pinyin]) {
+    return {
+      pinyin,
+      initial: null,
+      final: pinyin,
+      code: ZERO_CODE_BY_PINYIN[pinyin],
+      zero: true,
+    };
+  }
+  let initial = '';
+  if (pinyin.startsWith('zh') || pinyin.startsWith('ch') || pinyin.startsWith('sh')) {
+    initial = pinyin.slice(0, 2);
+  } else if (/^[bpmfdtnlgkhjqxrzcsyw]/.test(pinyin)) {
+    initial = pinyin.slice(0, 1);
+  }
+  if (!initial) return null;
+  const final = pinyin.slice(initial.length);
+  const initialKey = INITIAL_KEY_BY_PINYIN[initial];
+  const finalKey = FINAL_KEY_BY_PINYIN[final];
+  if (!initialKey || !finalKey) return null;
+  return {
+    pinyin,
+    initial,
+    final,
+    code: `${initialKey}${finalKey}`,
+    zero: false,
+  };
+}
+
+function lookupEmptyHTML() {
+  return `
+    <div class="lookup-empty">
+      <span class="lookup-empty-icon">${icon('search')}</span>
+      <div>
+        <b>输入一个汉字或拼音音节</b>
+        <small>可以查前 500 字，也可以查 9901 字的完整字表；输入 shuang、xue、nü 也能直接拆。</small>
+      </div>
+    </div>
+  `;
+}
+
+function lookupBreakdown(analysis, code) {
+  const firstKey = code[0];
+  const secondKey = code[1];
+  const firstLabel = analysis.zero ? '零声母' : '声母';
+  const firstValue = analysis.zero ? '∅' : analysis.initial;
+  return `
+    <div class="lookup-formula">
+      <div class="lookup-piece">
+        <span>${firstLabel}</span>
+        <b>${firstValue || '∅'}</b>
+        <kbd class="lookup-key">${firstKey}</kbd>
+      </div>
+      <span class="lookup-op">+</span>
+      <div class="lookup-piece">
+        <span>韵母</span>
+        <b>${formatFinal(analysis.final)}</b>
+        <kbd class="lookup-key">${secondKey}</kbd>
+      </div>
+      <span class="lookup-op">=</span>
+      <div class="lookup-code">${code}</div>
+    </div>
+  `;
+}
+
+function lookupExamples(code, excludeChar = '') {
+  const examples = ALL_CHARACTERS
+    .filter((item) => item.code === code && item.char !== excludeChar)
+    .slice(0, 8);
+  if (!examples.length) return '';
+  return `
+    <div class="lookup-examples">
+      <span>同码字</span>
+      <div class="lookup-example-list">
+        ${examples.map((item) => `
+          <button class="lookup-example" type="button" data-lookup-char="${item.char}" title="${formatPinyinDisplay(item.pinyin)} · ${item.code}">
+            ${item.char}
+          </button>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderCharLookup(meta) {
+  const analysis = analyzePinyin(meta.pinyin);
+  const altCodes = (meta.alts || []).map((code) => `<span class="lookup-alt-code">${code}</span>`).join(' / ');
+  return `
+    <div class="lookup-result-grid">
+      <div class="lookup-glyph">${meta.char}</div>
+      <div class="lookup-detail">
+        <div class="lookup-kicker">字频 #${pad3(meta.rank)} · ${meta.rank <= CHARACTERS.length ? '核心 500 字' : '扩展字表'} · 累计覆盖 ${Number(meta.cum).toFixed(2)}%</div>
+        <div class="lookup-pinyin">${formatPinyinDisplay(meta.pinyin)}</div>
+        ${lookupBreakdown(analysis, meta.code)}
+        ${meta.alts?.length ? `<div class="lookup-alts">多音字也接受 ${altCodes} <span>（${meta.altPinyin.join(' / ')}）</span></div>` : ''}
+      </div>
+    </div>
+    ${lookupExamples(meta.code, meta.char)}
+  `;
+}
+
+function renderPinyinLookup(analysis) {
+  const examples = lookupExamples(analysis.code);
+  return `
+    <div class="lookup-result-grid">
+      <div class="lookup-glyph is-pinyin">拼</div>
+      <div class="lookup-detail">
+        <div class="lookup-kicker">拼音拆解 · 两键一字</div>
+        <div class="lookup-pinyin">${formatPinyinDisplay(analysis.pinyin)}</div>
+        ${lookupBreakdown(analysis, analysis.code)}
+        <div class="lookup-note">输入这个拼音的任意汉字，首键与第二键都落在同样的两个字母上。</div>
+      </div>
+    </div>
+    ${examples}
+  `;
+}
+
+function updateLookup(value) {
+  const input = $('#mapSearch');
+  if (input && input.value !== value) input.value = value;
+  const result = $('#mapLookupResult');
+  if (!result) return;
+  $$('.keymap-key').forEach((key) => key.classList.remove('is-lookup'));
+
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    result.innerHTML = lookupEmptyHTML();
+    return;
+  }
+
+  const cjk = raw.match(/[\u3400-\u9fff\uf900-\ufaff]/);
+  if (cjk) {
+    const char = cjk[0];
+    const meta = CHAR_BY_CHAR.get(char);
+    if (!meta) {
+      result.innerHTML = `
+        <div class="lookup-notfound">
+          字频表前 ${FULL_TOTAL_CHARS} 字中没有「${escapeHTML(char)}」。
+          <small>仍可以输入它的拼音来拆解，例如 shuang。</small>
+        </div>
+      `;
+      return;
+    }
+    const analysis = analyzePinyin(meta.pinyin);
+    if (!analysis) {
+      result.innerHTML = `<div class="lookup-notfound">这个字的拼音暂时无法拆解。</div>`;
+      return;
+    }
+    result.innerHTML = renderCharLookup(meta);
+    highlightLookupKeys(meta.code);
+    return;
+  }
+
+  const analysis = analyzePinyin(raw);
+  if (!analysis) {
+    result.innerHTML = `
+      <div class="lookup-notfound">
+        无法拆解「${escapeHTML(raw)}」。
+        <small>请输入一个汉字，或一个完整拼音音节，如 shuang、xue、nü。</small>
+      </div>
+    `;
+    return;
+  }
+  result.innerHTML = renderPinyinLookup(analysis);
+  highlightLookupKeys(analysis.code);
+}
+
+function highlightLookupKeys(code) {
+  [...new Set(String(code).split(''))].forEach((letter) => {
+    const key = $(`.keymap-key[data-key="${letter}"]`);
+    if (key) key.classList.add('is-lookup');
+  });
+}
+
 function renderKeymapView() {
   const finalEntries = KEY_ROWS.flat().flatMap((letter) =>
     KEY_MAP[letter].finals.map((final) => ({ final, letter }))
@@ -1884,8 +2141,41 @@ function renderKeymapView() {
       description: '声母落在同名字母上，zh / ch / sh 分别移入 V / I / U；所有复韵母被压缩到 26 个字母键中。两键一字。',
       routeIcon: 'keymap',
       routeStrong: '26 键',
-      routeSmall: `${finalEntries.length} 个韵母映射 · 两键一字`,
+      routeSmall: `${finalEntries.length} 个韵母映射 · 可查 ${FULL_TOTAL_CHARS} 字`,
     })}
+
+    <section class="lookup-card" aria-labelledby="lookupTitle">
+      <div class="lookup-card-head">
+        <div>
+          <span class="eyebrow">查 字 拆 解 · LOOKUP</span>
+          <h2 id="lookupTitle">搜索汉字或拼音</h2>
+        </div>
+        <span class="lookup-count">完整字表 · ${FULL_TOTAL_CHARS} 字</span>
+      </div>
+      <div class="lookup-search-row">
+        <span class="lookup-search-icon">${icon('search')}</span>
+        <input
+          id="mapSearch"
+          type="search"
+          placeholder="输入汉字或拼音，如 双 / shuang / nü"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="搜索汉字或拼音并拆解双拼编码"
+        />
+        <button class="button primary lookup-submit" type="button" data-action="lookup">拆解</button>
+      </div>
+      <div class="lookup-samples">
+        <span>试试</span>
+        <button type="button" data-lookup-char="双">双</button>
+        <button type="button" data-lookup-char="学">学</button>
+        <button type="button" data-lookup-char="女">女</button>
+        <button type="button" data-lookup-pinyin="shuang">shuang</button>
+        <button type="button" data-lookup-pinyin="xue">xue</button>
+      </div>
+      <div id="mapLookupResult" class="lookup-result" aria-live="polite">
+        ${lookupEmptyHTML()}
+      </div>
+    </section>
 
     <div class="keymap-layout">
       <section class="keymap-card" aria-label="小鹤双拼键盘">
@@ -2019,7 +2309,7 @@ function renderWeakChars() {
     <div class="weak-row">
       <span class="weak-char">${row.char}</span>
       <span class="weak-copy">
-        <b>${row.char} · ${row.meta?.pinyin || ''}</b>
+        <b>${row.char} · ${formatPinyinDisplay(row.meta?.pinyin || '')}</b>
         <small>${row.errors} 次错键 / 出现 ${row.seen} 次</small>
       </span>
       <span class="weak-count">${row.errors}</span>
@@ -2255,6 +2545,13 @@ function handleAppClick(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
 
+  const lookupButton = target.closest('[data-lookup-char], [data-lookup-pinyin]');
+  if (lookupButton) {
+    const value = lookupButton.dataset.lookupChar || lookupButton.dataset.lookupPinyin || '';
+    updateLookup(value);
+    return;
+  }
+
   const navButton = target.closest('[data-nav]');
   if (navButton) {
     setView(navButton.dataset.nav);
@@ -2282,6 +2579,8 @@ function handleAppClick(event) {
     const action = actionButton.dataset.action;
     if (action === 'brand') {
       setView('practice');
+    } else if (action === 'lookup') {
+      updateLookup($('#mapSearch')?.value || '');
     } else if (action === 'theme') {
       toggleTheme();
     } else if (action === 'settings') {
@@ -2461,6 +2760,17 @@ window.addEventListener('compositionstart', () => {
 
 window.addEventListener('keydown', handleKeydown);
 app.addEventListener('click', handleAppClick);
+app.addEventListener('input', (event) => {
+  if (event.target instanceof HTMLInputElement && event.target.id === 'mapSearch') {
+    updateLookup(event.target.value);
+  }
+});
+app.addEventListener('keydown', (event) => {
+  if (event.target instanceof HTMLInputElement && event.target.id === 'mapSearch' && event.key === 'Enter') {
+    event.preventDefault();
+    updateLookup(event.target.value);
+  }
+});
 initDialogs();
 initRangeDialog();
 applyTheme();

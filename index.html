@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="按字频从高到低练习小鹤双拼。10 阶共 500 字，支持自定义字频范围、实时键位提示、速度与准确率统计。" />
+  <meta name="description" content="按字频从高到低练习小鹤双拼。10 阶 500 字核心路线，覆盖 9901 字的搜索拆字与自定义范围，实时键位、速度与准确率统计。" />
   <meta name="theme-color" content="#f3efe5" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="鹤字 · 小鹤双拼字频练习" />
-  <meta property="og:description" content="按字频从高到低练习小鹤双拼。10 阶共 500 字，支持自定义范围与实时键位提示。" />
+  <meta property="og:description" content="按字频从高到低练习小鹤双拼。500 字核心路线、9901 字搜索与自定义范围，实时键位提示。" />
   <meta property="og:image" content="https://kelsonz.github.io/xiaohe-shuangpin/docs/practice.png" />
   <meta property="og:url" content="https://kelsonz.github.io/xiaohe-shuangpin/" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -75,13 +75,16 @@
       </button>
     </div>
 
-    <p class="range-lead">自主选择要练的字频区间。按字频从高到低，每 50 字自动分一组；最后一组可能不足 50 字。</p>
+    <p class="range-lead">自主选择要练的字频区间，范围覆盖完整字频表（1–9901 字）。按字频从高到低，每 50 字自动分一组；最后一组可能不足 50 字。</p>
 
     <div class="range-presets" aria-label="常用范围">
       <button type="button" class="range-preset" data-range-preset="1-50">001–050</button>
       <button type="button" class="range-preset" data-range-preset="1-100">001–100</button>
       <button type="button" class="range-preset" data-range-preset="1-200">001–200</button>
       <button type="button" class="range-preset" data-range-preset="1-500">001–500</button>
+      <button type="button" class="range-preset" data-range-preset="1-1000">001–1000</button>
+      <button type="button" class="range-preset" data-range-preset="1-5000">001–5000</button>
+      <button type="button" class="range-preset range-preset-all" data-range-preset="1-9901">全部 9901</button>
       <button type="button" class="range-preset" data-range-preset="101-200">101–200</button>
       <button type="button" class="range-preset" data-range-preset="201-300">201–300</button>
     </div>
@@ -89,13 +92,23 @@
     <div class="range-inputs">
       <label class="range-field">
         <span>起始字频</span>
-        <span class="range-input-wrap"><b>#</b><input id="rangeStart" type="number" min="1" max="500" step="1" inputmode="numeric" aria-label="起始字频序号" /></span>
+        <span class="range-input-wrap"><b>#</b><input id="rangeStart" type="number" min="1" max="9901" step="1" inputmode="numeric" aria-label="起始字频序号" /></span>
       </label>
       <span class="range-dash" aria-hidden="true">—</span>
       <label class="range-field">
         <span>结束字频</span>
-        <span class="range-input-wrap"><b>#</b><input id="rangeEnd" type="number" min="1" max="500" step="1" inputmode="numeric" aria-label="结束字频序号" /></span>
+        <span class="range-input-wrap"><b>#</b><input id="rangeEnd" type="number" min="1" max="9901" step="1" inputmode="numeric" aria-label="结束字频序号" /></span>
       </label>
+    </div>
+
+    <div class="range-steps" aria-label="结束字频步增">
+      <span>扩展结束字频</span>
+      <div class="range-step-buttons">
+        <button type="button" data-range-step="50" title="结束字频 +50">+50</button>
+        <button type="button" data-range-step="100" title="结束字频 +100">+100</button>
+        <button type="button" data-range-step="200" title="结束字频 +200">+200</button>
+        <button type="button" data-range-step="500" title="结束字频 +500">+500</button>
+      </div>
     </div>
 
     <div class="range-summary" id="rangeSummary" aria-live="polite"></div>
