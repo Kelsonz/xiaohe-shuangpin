@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="按字频从高到低练习小鹤双拼。10 阶共 500 字，支持自定义字频范围、实时键位提示、速度与准确率统计。" />
+  <meta name="theme-color" content="#f3efe5" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="鹤字 · 小鹤双拼字频练习" />
+  <meta property="og:description" content="按字频从高到低练习小鹤双拼。10 阶共 500 字，支持自定义范围与实时键位提示。" />
+  <meta property="og:image" content="docs/practice.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <title>鹤字 · 小鹤双拼字频练习</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23c94b36'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%23fdf8ee' font-family='serif'%3E鹤%3C/text%3E%3C/svg%3E" />
+</head>
+<body>
+  <div id="app"></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <dialog id="settingsDialog" class="modal settings-modal" aria-labelledby="settingsTitle">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">PREFERENCES</span>
+        <h2 id="settingsTitle">练习设置</h2>
+      </div>
+      <button class="icon-button" data-close-dialog="settingsDialog" aria-label="关闭设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="settings-list">
+      <div class="setting-row">
+        <div>
+          <strong>键位提示</strong>
+          <p>显示双拼编码，并在键盘上高亮下一键。</p>
+        </div>
+        <button class="switch" type="button" id="hintSwitch" role="switch" aria-checked="true"><span></span></button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>击键声音</strong>
+          <p>为正确与错误击键播放轻量提示音。</p>
+        </div>
+        <button class="switch" type="button" id="soundSwitch" role="switch" aria-checked="false"><span></span></button>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>深色模式</strong>
+          <p>夜间练习时使用墨色低亮度界面。</p>
+        </div>
+        <button class="switch" type="button" id="themeSwitch" role="switch" aria-checked="false"><span></span></button>
+      </div>
+    </div>
+    <div class="settings-note">
+      <span class="mini-seal">鹤</span>
+      <p>练习进度与统计只保存在当前浏览器。建议使用英文输入状态敲击字母键。</p>
+    </div>
+    <div class="modal-actions">
+      <button class="button ghost danger-text" type="button" id="resetFromSettings">清除全部进度</button>
+      <button class="button primary" type="button" data-close-dialog="settingsDialog">完成</button>
+    </div>
+  </dialog>
+
+  <dialog id="rangeDialog" class="modal range-modal" aria-labelledby="rangeTitle">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">WORD FREQUENCY</span>
+        <h2 id="rangeTitle">词频范围</h2>
+      </div>
+      <button class="icon-button" type="button" data-close-dialog="rangeDialog" aria-label="关闭词频范围设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+
+    <p class="range-lead">自主选择要练的字频区间。按字频从高到低，每 50 字自动分一组；最后一组可能不足 50 字。</p>
+
+    <div class="range-presets" aria-label="常用范围">
+      <button type="button" class="range-preset" data-range-preset="1-50">001–050</button>
+      <button type="button" class="range-preset" data-range-preset="1-100">001–100</button>
+      <button type="button" class="range-preset" data-range-preset="1-200">001–200</button>
+      <button type="button" class="range-preset" data-range-preset="1-500">001–500</button>
+      <button type="button" class="range-preset" data-range-preset="101-200">101–200</button>
+      <button type="button" class="range-preset" data-range-preset="201-300">201–300</button>
+    </div>
+
+    <div class="range-inputs">
+      <label class="range-field">
+        <span>起始字频</span>
+        <span class="range-input-wrap"><b>#</b><input id="rangeStart" type="number" min="1" max="500" step="1" inputmode="numeric" aria-label="起始字频序号" /></span>
+      </label>
+      <span class="range-dash" aria-hidden="true">—</span>
+      <label class="range-field">
+        <span>结束字频</span>
+        <span class="range-input-wrap"><b>#</b><input id="rangeEnd" type="number" min="1" max="500" step="1" inputmode="numeric" aria-label="结束字频序号" /></span>
+      </label>
+    </div>
+
+    <div class="range-summary" id="rangeSummary" aria-live="polite"></div>
+    <div class="range-preview" id="rangePreview" aria-hidden="true"></div>
+    <p class="range-error" id="rangeError" hidden></p>
+
+    <div class="modal-actions range-actions">
+      <button class="button ghost" type="button" id="rangeBack">返回十阶路线</button>
+      <button class="button primary" type="button" id="rangeApply">开始练习</button>
+    </div>
+  </dialog>
+
+  <dialog id="resetDialog" class="modal reset-modal" aria-labelledby="resetTitle">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">RESET</span>
+        <h2 id="resetTitle">清除所有进度？</h2>
+      </div>
+      <button class="icon-button" data-close-dialog="resetDialog" aria-label="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <p class="reset-copy">这会删除 10 阶解锁记录、每字统计和所有历史成绩。操作无法撤销。</p>
+    <div class="modal-actions">
+      <button class="button ghost" type="button" data-close-dialog="resetDialog">保留进度</button>
+      <button class="button danger" type="button" id="confirmReset">确认清除</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

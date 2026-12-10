@@ -1,0 +1,2485 @@
+import {
+  LEVELS,
+  KEY_ROWS,
+  KEY_MAP,
+  ZERO_INITIALS,
+  CHARACTERS,
+  SOURCE,
+  TOTAL_CHARS,
+  getLevel,
+  getLevelChars,
+} from './data.js';
+
+/* =========================================================
+   Constants & tiny helpers
+   ========================================================= */
+
+const STORAGE_KEY = 'hezi-xiaohe-practice-v1';
+const SESSION_SIZE = 50;
+const MAX_LEVEL = LEVELS.length;
+const CHAR_BY_CHAR = new Map(CHARACTERS.map((item) => [item.char, item]));
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+const pad2 = (value) => String(value).padStart(2, '0');
+const pad3 = (value) => String(value).padStart(3, '0');
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${pad2(seconds)}`;
+}
+
+function formatLiveCpm(cpm) {
+  return Math.max(0, Math.round(Number(cpm) || 0));
+}
+
+function formatCpm(cpm) {
+  const value = Number(cpm) || 0;
+  return value >= 100 ? Math.round(value).toString() : value.toFixed(1).replace(/\.0$/, '');
+}
+
+function formatPct(value) {
+  const number = Number(value) || 0;
+  return number >= 100 ? '100' : number.toFixed(1).replace(/\.0$/, '');
+}
+
+function formatFinal(final) {
+  return String(final).replace(/v/g, 'ü');
+}
+
+function splitPinyin(pinyin) {
+  const value = String(pinyin || '').toLowerCase();
+  let initial = '';
+  if (value.startsWith('zh') || value.startsWith('ch') || value.startsWith('sh')) {
+    initial = value.slice(0, 2);
+  } else if (/^[bpmfdtnlgkhjqxrzcsyw]/.test(value)) {
+    initial = value.slice(0, 1);
+  }
+  return { initial, final: value.slice(initial.length) };
+}
+
+function todayKey(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function dateKey(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function formatDate(ts) {
+  if (!ts) return '—';
+  const date = new Date(ts);
+  return new Intl.DateTimeFormat('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date);
+}
+
+function formatShortDate(ts) {
+  const date = new Date(ts);
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+function levelRange(level) {
+  return `${pad3(level.start)}–${pad3(level.end)}`;
+}
+
+function customGroupInfo(target = session) {
+  if (!target || target.mode !== 'custom' || !target.customRange) return null;
+  const range = target.customRange;
+  const span = range.end - range.start + 1;
+  const offset = clamp(Number(target.customOffset) || 0, 0, Math.max(span - 1, 0));
+  const groupStart = range.start + offset;
+  const groupEnd = groupStart + target.chars.length - 1;
+  const nextOffset = offset + target.chars.length;
+  const hasNext = nextOffset < span;
+  const groupCount = Math.max(1, Math.ceil(span / SESSION_SIZE));
+  const groupNumber = Math.floor(offset / SESSION_SIZE) + 1;
+  const nextGroupStart = range.start + Math.min(nextOffset, span - 1);
+  const nextGroupEnd = hasNext ? Math.min(range.end, nextGroupStart + SESSION_SIZE - 1) : null;
+  return { range, span, offset, groupStart, groupEnd, nextOffset, hasNext, groupCount, groupNumber, nextGroupStart, nextGroupEnd };
+}
+
+function keyFromEvent(event) {
+  if (event.key && /^[a-zA-Z]$/.test(event.key)) return event.key.toUpperCase();
+  if (event.code && /^Key[A-Z]$/.test(event.code)) return event.code.slice(3);
+  return null;
+}
+
+/* =========================================================
+   Icons
+   ========================================================= */
+
+const ICON_PATHS = {
+  practice:
+    '<rect x="2.6" y="5" width="18.8" height="14" rx="3"/><path d="M6.5 9.2h.01M10.2 9.2h.01M13.9 9.2h.01M17.6 9.2h.01M6.5 12.7h.01M10.2 12.7h.01M13.9 12.7h.01M17.6 12.7h.01M8 16.1h8"/>',
+  keymap:
+    '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>',
+  stats:
+    '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  lock:
+    '<rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  check:
+    '<path d="m4.5 12.5 5 5L19.5 7"/>',
+  refresh:
+    '<path d="M20 11a8 8 0 1 0-2.34 5.66"/><path d="M20 4v7h-7"/>',
+  skip:
+    '<path d="m5 5 9 7-9 7V5Z"/><path d="M18 5v14"/>',
+  volume:
+    '<path d="M11 5 6.5 9H3v6h3.5L11 19V5Z"/><path d="M15 9.5a4 4 0 0 1 0 5M17.8 7a7.5 7.5 0 0 1 0 10"/>',
+  volumeOff:
+    '<path d="M11 5 6.5 9H3v6h3.5L11 19V5Z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/>',
+  eye:
+    '<path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.7"/>',
+  eyeOff:
+    '<path d="M3 3l18 18"/><path d="M10.6 6.2A10.8 10.8 0 0 1 12 6c6.1 0 9.5 6 9.5 6a16 16 0 0 1-3 3.6M6.6 6.7C4 8.5 2.5 12 2.5 12s3.4 6 9.5 6a10 10 0 0 0 3.8-.7"/>',
+  settings:
+    '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.09A1.7 1.7 0 0 0 9 19.35a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.63 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.09A1.7 1.7 0 0 0 4.65 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.63a1.7 1.7 0 0 0 1.03-1.56V3h4v.09A1.7 1.7 0 0 0 15 4.65a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.37 9a1.7 1.7 0 0 0 1.56 1.03H21v4h-.09A1.7 1.7 0 0 0 19.4 15Z"/>',
+  sun:
+    '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/>',
+  moon:
+    '<path d="M20.5 14.1A8.5 8.5 0 0 1 9.9 3.5 8.5 8.5 0 1 0 20.5 14.1Z"/>',
+  arrow:
+    '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  clock:
+    '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  route:
+    '<circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><path d="M8.2 18H13a4 4 0 0 0 4-4V8.2"/>',
+  spark:
+    '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/>',
+  x:
+    '<path d="M6 6l12 12M18 6L6 18"/>',
+  chevron:
+    '<path d="m9 18 6-6-6-6"/>',
+  target:
+    '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
+  sliders:
+    '<path d="M4 7h7M15 7h5M4 17h4M12 17h8"/><circle cx="13" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+};
+
+function icon(name, className = '') {
+  const path = ICON_PATHS[name] || ICON_PATHS.spark;
+  return `<svg class="${className}" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+
+/* =========================================================
+   Persistent state
+   ========================================================= */
+
+function defaultState() {
+  return {
+    version: 1,
+    unlockedLevel: 1,
+    activeLevel: 1,
+    levels: {},
+    sessions: [],
+    keyErrors: {},
+    view: 'practice',
+    resume: null,
+    mode: 'level',
+    customRange: null,
+    customOffset: 0,
+    settings: {
+      hints: true,
+      sound: false,
+      theme: 'light',
+    },
+  };
+}
+
+function loadState() {
+  const fallback = defaultState();
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const saved = JSON.parse(raw);
+    if (!saved || typeof saved !== 'object') return fallback;
+    const merged = {
+      ...fallback,
+      ...saved,
+      levels: saved.levels && typeof saved.levels === 'object' ? saved.levels : {},
+      sessions: Array.isArray(saved.sessions) ? saved.sessions : [],
+      keyErrors: saved.keyErrors && typeof saved.keyErrors === 'object' ? saved.keyErrors : {},
+      settings: {
+        ...fallback.settings,
+        ...(saved.settings && typeof saved.settings === 'object' ? saved.settings : {}),
+      },
+    };
+    merged.unlockedLevel = clamp(Number(merged.unlockedLevel) || 1, 1, MAX_LEVEL);
+    merged.activeLevel = clamp(Number(merged.activeLevel) || 1, 1, merged.unlockedLevel);
+    if (!['practice', 'keymap', 'stats'].includes(merged.view)) merged.view = 'practice';
+    if (!merged.resume || typeof merged.resume !== 'object') merged.resume = null;
+    merged.mode = merged.mode === 'custom' ? 'custom' : 'level';
+    const savedRange = normalizeRange(merged.customRange);
+    merged.customRange = savedRange;
+    merged.customOffset = Math.max(0, Math.round(Number(merged.customOffset) || 0));
+    if (savedRange) {
+      const span = savedRange.end - savedRange.start + 1;
+      if (merged.customOffset >= span) merged.customOffset = 0;
+    } else {
+      merged.mode = 'level';
+    }
+    if (!['light', 'dark'].includes(merged.settings.theme)) merged.settings.theme = 'light';
+    merged.settings.hints = Boolean(merged.settings.hints);
+    merged.settings.sound = Boolean(merged.settings.sound);
+    return merged;
+  } catch (error) {
+    console.warn('Unable to read saved practice data.', error);
+    return fallback;
+  }
+}
+
+function saveState() {
+  state.view = ['practice', 'keymap', 'stats'].includes(view) ? view : 'practice';
+  if (session) {
+    if (session.mode === 'custom') {
+      state.mode = 'custom';
+      if (session.customRange) state.customRange = { ...session.customRange };
+      if (!session.finished) state.customOffset = session.customOffset;
+    } else {
+      state.mode = 'level';
+      if (!session.finished && session.levelId) state.activeLevel = session.levelId;
+    }
+  }
+  state.resume = session && !session.finished ? serializeSession() : null;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (error) {
+    console.warn('Unable to save practice data.', error);
+  }
+}
+
+function getLevelStat(levelId) {
+  const key = String(levelId);
+  if (!state.levels[key] || typeof state.levels[key] !== 'object') {
+    state.levels[key] = {
+      completed: false,
+      attempts: 0,
+      bestCpm: 0,
+      bestAccuracy: 0,
+      charStats: {},
+    };
+  }
+  const levelStat = state.levels[key];
+  if (!levelStat.charStats || typeof levelStat.charStats !== 'object') levelStat.charStats = {};
+  return levelStat;
+}
+
+/* =========================================================
+   Runtime state
+   ========================================================= */
+
+const state = loadState();
+document.documentElement.dataset.theme = state.settings.theme;
+
+let view = resolveInitialView();
+let restoredSession = restoreSession(state.resume);
+let fallbackLevelId = clamp(Number(state.activeLevel) || 1, 1, state.unlockedLevel);
+const initialRange = restoredSession?.customRange || normalizeRange(state.customRange);
+const initialOffset = restoredSession?.customOffset ?? state.customOffset;
+const initialMode = restoredSession?.mode || (state.mode === 'custom' && initialRange ? 'custom' : 'level');
+let levelId = restoredSession?.mode === 'level' ? restoredSession.levelId : fallbackLevelId;
+let session = restoredSession || (initialMode === 'custom' && initialRange
+  ? createCustomSession(initialRange, initialOffset)
+  : createSession(levelId));
+if (session.mode === 'custom') {
+  state.mode = 'custom';
+  state.customRange = { ...session.customRange };
+  state.customOffset = session.customOffset;
+} else {
+  state.mode = 'level';
+  levelId = session.levelId;
+}
+let lastRenderIndex = restoredSession ? restoredSession.index : -1;
+let keymapSelected = 'Q';
+let toastTimer = null;
+let sessionSaveTimer = null;
+let lastAutoSaveAt = 0;
+let audioContext = null;
+let compositionWarned = false;
+const restoredNotice = Boolean(restoredSession && (restoredSession.index > 0 || restoredSession.started));
+
+const app = $('#app');
+const toast = $('#toast');
+const settingsDialog = $('#settingsDialog');
+const resetDialog = $('#resetDialog');
+const rangeDialog = $('#rangeDialog');
+
+/* =========================================================
+   Session model
+   ========================================================= */
+
+function normalizeRange(range) {
+  if (!range || typeof range !== 'object') return null;
+  const start = Math.round(Number(range.start));
+  const end = Math.round(Number(range.end));
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const low = clamp(start, 1, TOTAL_CHARS);
+  const high = clamp(end, 1, TOTAL_CHARS);
+  return low <= high ? { start: low, end: high } : { start: high, end: low };
+}
+
+function buildSession(chars, meta = {}) {
+  return {
+    mode: meta.mode === 'custom' ? 'custom' : 'level',
+    levelId: meta.levelId ?? null,
+    customRange: meta.customRange ? { ...meta.customRange } : null,
+    customOffset: Number(meta.customOffset) || 0,
+    chars,
+    index: 0,
+    keyIndex: 0,
+    activeCode: chars[0]?.code || '',
+    correctKeys: 0,
+    errors: 0,
+    skipped: 0,
+    started: false,
+    finished: false,
+    startedAtTs: null,
+    elapsedMs: 0,
+    runningSince: null,
+    currentCharErrors: 0,
+    charErrorMap: {},
+    keyErrorMap: {},
+    durationMs: 0,
+    cpm: 0,
+    accuracy: 0,
+    nextLevelId: null,
+    nextCustomOffset: null,
+    rangeCompleted: false,
+    isBestCpm: false,
+    isBestAccuracy: false,
+  };
+}
+
+function createSession(id) {
+  const chars = getLevelChars(id).map((item) => ({ ...item }));
+  return buildSession(chars, { mode: 'level', levelId: id });
+}
+
+function createCustomSession(range, offset = 0) {
+  const normalized = normalizeRange(range);
+  if (!normalized) return createSession(1);
+  const span = normalized.end - normalized.start + 1;
+  const safeOffset = clamp(Math.round(Number(offset)) || 0, 0, Math.max(span - 1, 0));
+  const startIndex = normalized.start - 1 + safeOffset;
+  const endIndex = Math.min(normalized.end, startIndex + SESSION_SIZE);
+  const chars = CHARACTERS.slice(startIndex, endIndex).map((item) => ({ ...item }));
+  return buildSession(chars, {
+    mode: 'custom',
+    levelId: null,
+    customRange: normalized,
+    customOffset: safeOffset,
+  });
+}
+
+function sanitizeCountMap(value) {
+  const clean = {};
+  if (!value || typeof value !== 'object') return clean;
+  for (const [key, raw] of Object.entries(value)) {
+    const count = Number(raw);
+    if (Number.isFinite(count) && count > 0) clean[key] = Math.round(count);
+  }
+  return clean;
+}
+
+function restoreSession(saved) {
+  if (!saved || typeof saved !== 'object') return null;
+
+  const mode = saved.mode === 'custom' ? 'custom' : 'level';
+  let restored;
+  if (mode === 'custom') {
+    const range = normalizeRange(saved.customRange);
+    if (!range) return null;
+    const span = range.end - range.start + 1;
+    const offset = Math.round(Number(saved.customOffset) || 0);
+    if (!Number.isInteger(offset) || offset < 0 || offset >= span) return null;
+    restored = createCustomSession(range, offset);
+  } else {
+    const savedLevel = Number(saved.levelId);
+    const level = getLevel(savedLevel);
+    if (!level || savedLevel > state.unlockedLevel) return null;
+    restored = createSession(savedLevel);
+  }
+
+  const chars = restored.chars;
+  const index = Number(saved.index);
+  if (!Number.isInteger(index) || index < 0 || index >= chars.length) return null;
+
+  const char = chars[index];
+  const options = [char.code, ...(char.alts || [])];
+  const keyIndex = Number(saved.keyIndex) === 1 ? 1 : 0;
+  const activeCode = options.includes(saved.activeCode) ? saved.activeCode : char.code;
+  const correctKeys = Math.max(0, Math.round(Number(saved.correctKeys) || 0));
+  const errors = Math.max(0, Math.round(Number(saved.errors) || 0));
+  const elapsedMs = clamp(Number(saved.elapsedMs) || 0, 0, 12 * 60 * 60 * 1000);
+
+  restored.index = index;
+  restored.keyIndex = keyIndex;
+  restored.activeCode = activeCode;
+  restored.correctKeys = correctKeys;
+  restored.errors = errors;
+  restored.skipped = Math.max(0, Math.round(Number(saved.skipped) || 0));
+  restored.started = Boolean(saved.started) || index > 0 || correctKeys > 0 || errors > 0 || elapsedMs > 0;
+  restored.startedAtTs = Number(saved.startedAtTs) || null;
+  restored.elapsedMs = elapsedMs;
+  restored.runningSince = null;
+  restored.currentCharErrors = Math.max(0, Math.round(Number(saved.currentCharErrors) || 0));
+  restored.charErrorMap = sanitizeCountMap(saved.charErrorMap);
+  restored.keyErrorMap = sanitizeCountMap(saved.keyErrorMap);
+  return restored;
+}
+
+function serializeSession() {
+  if (!session || session.finished || !session.chars.length || session.index >= session.chars.length) {
+    return null;
+  }
+  return {
+    mode: session.mode,
+    levelId: session.levelId,
+    customRange: session.customRange ? { ...session.customRange } : null,
+    customOffset: session.customOffset,
+    index: session.index,
+    keyIndex: session.keyIndex,
+    activeCode: session.activeCode,
+    correctKeys: session.correctKeys,
+    errors: session.errors,
+    skipped: session.skipped,
+    started: session.started,
+    startedAtTs: session.startedAtTs,
+    elapsedMs: Math.round(getElapsed()),
+    currentCharErrors: session.currentCharErrors,
+    charErrorMap: { ...session.charErrorMap },
+    keyErrorMap: { ...session.keyErrorMap },
+  };
+}
+
+function resolveInitialView() {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (['practice', 'keymap', 'stats'].includes(hash)) return hash;
+  if (['practice', 'keymap', 'stats'].includes(state.view)) return state.view;
+  return 'practice';
+}
+
+function syncViewHash() {
+  try {
+    const url = new URL(window.location.href);
+    url.hash = view === 'practice' ? '' : view;
+    window.history.replaceState(null, '', url);
+  } catch (error) {
+    // URL updates are a convenience; practice must still work without them.
+  }
+}
+
+function scheduleSave() {
+  if (sessionSaveTimer) window.clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = window.setTimeout(() => {
+    sessionSaveTimer = null;
+    saveState();
+  }, 180);
+}
+
+function getElapsed() {
+  if (!session) return 0;
+  if (session.runningSince !== null) {
+    return session.elapsedMs + (performance.now() - session.runningSince);
+  }
+  return session.elapsedMs;
+}
+
+function pauseSession() {
+  if (!session || session.runningSince === null) return;
+  session.elapsedMs += performance.now() - session.runningSince;
+  session.runningSince = null;
+}
+
+function resumeSession() {
+  if (
+    view === 'practice' &&
+    session &&
+    !session.finished &&
+    session.started &&
+    session.runningSince === null &&
+    !document.querySelector('dialog[open]')
+  ) {
+    session.runningSince = performance.now();
+  }
+}
+
+function liveStats() {
+  const elapsed = getElapsed();
+  const cpm = elapsed > 400 ? session.index / (elapsed / 60000) : 0;
+  const totalKeys = session.correctKeys + session.errors;
+  const accuracy = totalKeys ? (session.correctKeys / totalKeys) * 100 : 100;
+  return { elapsed, cpm, accuracy };
+}
+
+function startLevel(id) {
+  const numeric = Number(id);
+  if (!Number.isFinite(numeric) || !getLevel(numeric)) return;
+  if (numeric > state.unlockedLevel) {
+    showToast(`完成第 ${pad2(state.unlockedLevel)} 阶后解锁这一阶。`, 'accent');
+    return;
+  }
+  pauseSession();
+  levelId = numeric;
+  state.activeLevel = numeric;
+  session = createSession(numeric);
+  lastRenderIndex = -1;
+  view = 'practice';
+  syncViewHash();
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function startCustomSession(range, offset = 0) {
+  const normalized = normalizeRange(range);
+  if (!normalized) {
+    showToast('请选择有效的字频范围。', 'accent');
+    return;
+  }
+  pauseSession();
+  const nextSession = createCustomSession(normalized, offset);
+  state.mode = 'custom';
+  state.customRange = { ...normalized };
+  state.customOffset = nextSession.customOffset;
+  session = nextSession;
+  lastRenderIndex = -1;
+  view = 'practice';
+  syncViewHash();
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function restartSession() {
+  pauseSession();
+  session = createSession(levelId);
+  lastRenderIndex = -1;
+  view = 'practice';
+  syncViewHash();
+  saveState();
+  render();
+  showToast('已重新开始本阶练习。');
+}
+
+function currentChar() {
+  return session?.chars?.[session.index] || null;
+}
+
+function currentOptions() {
+  const char = currentChar();
+  if (!char) return [];
+  return [char.code, ...(char.alts || [])];
+}
+
+function currentCode() {
+  return session?.activeCode || currentChar()?.code || '';
+}
+
+function displayPinyinFor(char, code) {
+  if (!char) return '';
+  const altIndex = (char.alts || []).indexOf(code);
+  if (altIndex >= 0) return char.altPinyin?.[altIndex] || char.pinyin;
+  return char.pinyin;
+}
+
+/* =========================================================
+   Input
+   ========================================================= */
+
+function ensureStarted() {
+  if (!session || session.started) return;
+  session.started = true;
+  session.startedAtTs = Date.now();
+  if (view === 'practice') session.runningSince = performance.now();
+}
+
+function inputKey(letter) {
+  if (view !== 'practice' || !session || session.finished) return;
+  const char = currentChar();
+  if (!char) return;
+  const key = String(letter).toUpperCase();
+  if (!/^[A-Z]$/.test(key)) return;
+
+  ensureStarted();
+
+  const options = currentOptions();
+  const active = currentCode();
+  const position = session.keyIndex;
+  const activeOptions = position === 0
+    ? options
+    : options.filter((code) => code[0] === active[0]);
+  const candidates = activeOptions.length ? activeOptions : options;
+  const valid = candidates.some((code) => code[position] === key);
+
+  if (!valid) {
+    session.errors += 1;
+    session.currentCharErrors += 1;
+    const expected = candidates[0]?.[position] || active[position] || active[0];
+    session.keyErrorMap[expected] = (session.keyErrorMap[expected] || 0) + 1;
+    playSound('error');
+    syncPractice();
+    showErrorFeedback();
+    scheduleSave();
+    return;
+  }
+
+  session.correctKeys += 1;
+  playSound('click');
+
+  if (position === 0) {
+    const matches = options.filter((code) => code[0] === key);
+    session.activeCode = matches[0] || char.code;
+    session.keyIndex = 1;
+    syncPractice();
+    scheduleSave();
+    return;
+  }
+
+  advanceChar();
+}
+
+function advanceChar() {
+  const char = currentChar();
+  if (!char) return;
+  if (session.currentCharErrors > 0) {
+    session.charErrorMap[char.char] = (session.charErrorMap[char.char] || 0) + session.currentCharErrors;
+  }
+  session.index += 1;
+  session.keyIndex = 0;
+  session.currentCharErrors = 0;
+
+  const next = session.chars[session.index];
+  session.activeCode = next?.code || '';
+
+  if (session.index >= session.chars.length) {
+    finishSession();
+    return;
+  }
+  syncPractice();
+  scheduleSave();
+}
+
+function skipChar() {
+  if (!session || session.finished || view !== 'practice') return;
+  ensureStarted();
+  const char = currentChar();
+  if (!char) return;
+  session.skipped += 1;
+  session.errors += 2;
+  session.currentCharErrors += 2;
+  const expected = currentCode()[session.keyIndex] || char.code[0];
+  session.keyErrorMap[expected] = (session.keyErrorMap[expected] || 0) + 1;
+  showToast('已跳过，本字计为两次错键。');
+  advanceChar();
+}
+
+function finishSession() {
+  if (!session || session.finished) return;
+  pauseSession();
+  session.finished = true;
+  session.durationMs = Math.max(Math.round(session.elapsedMs), 1);
+
+  const completed = session.chars.length;
+  const cpm = session.durationMs > 0 ? completed / (session.durationMs / 60000) : 0;
+  const totalKeys = session.correctKeys + session.errors;
+  const accuracy = totalKeys ? (session.correctKeys / totalKeys) * 100 : 0;
+
+  session.cpm = cpm;
+  session.accuracy = accuracy;
+  session.startedAtTs = session.startedAtTs || Date.now();
+
+  const isCustom = session.mode === 'custom';
+  let recordRange = null;
+
+  if (isCustom) {
+    const range = { ...session.customRange };
+    const span = range.end - range.start + 1;
+    const nextOffset = session.customOffset + completed;
+    const rangeCompleted = nextOffset >= span;
+
+    session.rangeCompleted = rangeCompleted;
+    session.nextCustomOffset = rangeCompleted ? 0 : nextOffset;
+    session.isBestCpm = false;
+    session.isBestAccuracy = false;
+
+    state.mode = 'custom';
+    state.customRange = range;
+    state.customOffset = session.nextCustomOffset;
+
+    for (const char of session.chars) {
+      const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
+      const ownerStat = getLevelStat(ownerLevel);
+      const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
+      stat.seen += 1;
+      stat.errors += session.charErrorMap[char.char] || 0;
+      ownerStat.charStats[char.char] = stat;
+    }
+
+    recordRange = {
+      rangeStart: range.start,
+      rangeEnd: range.end,
+      groupStart: range.start + session.customOffset,
+      groupEnd: range.start + session.customOffset + completed - 1,
+    };
+  } else {
+    const levelStat = getLevelStat(session.levelId);
+    const previousBest = Number(levelStat.bestCpm) || 0;
+    const previousBestAccuracy = Number(levelStat.bestAccuracy) || 0;
+    const wasFrontier = session.levelId >= state.unlockedLevel;
+
+    session.isBestCpm = previousBest === 0 || cpm > previousBest + 0.01;
+    session.isBestAccuracy = previousBestAccuracy === 0 || accuracy > previousBestAccuracy + 0.01;
+
+    levelStat.completed = true;
+    levelStat.attempts = (Number(levelStat.attempts) || 0) + 1;
+    levelStat.bestCpm = Math.max(previousBest, cpm);
+    levelStat.bestAccuracy = Math.max(previousBestAccuracy, accuracy);
+    levelStat.lastPracticeAt = Date.now();
+
+    for (const char of session.chars) {
+      const stat = levelStat.charStats[char.char] || { seen: 0, errors: 0 };
+      stat.seen += 1;
+      stat.errors += session.charErrorMap[char.char] || 0;
+      levelStat.charStats[char.char] = stat;
+    }
+
+    const nextLevel = session.levelId < MAX_LEVEL ? session.levelId + 1 : null;
+    if (wasFrontier && nextLevel) {
+      state.unlockedLevel = Math.max(state.unlockedLevel, nextLevel);
+      session.nextLevelId = nextLevel;
+      state.activeLevel = nextLevel;
+    } else {
+      state.activeLevel = session.levelId;
+    }
+  }
+
+  for (const [key, count] of Object.entries(session.keyErrorMap)) {
+    state.keyErrors[key] = (Number(state.keyErrors[key]) || 0) + count;
+  }
+
+  const record = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    ts: Date.now(),
+    mode: session.mode,
+    levelId: isCustom ? null : session.levelId,
+    rangeStart: recordRange?.rangeStart ?? null,
+    rangeEnd: recordRange?.rangeEnd ?? null,
+    groupStart: recordRange?.groupStart ?? null,
+    groupEnd: recordRange?.groupEnd ?? null,
+    chars: completed,
+    cpm,
+    accuracy,
+    errors: session.errors,
+    correctKeys: session.correctKeys,
+    skipped: session.skipped,
+    durationMs: session.durationMs,
+  };
+  state.sessions.unshift(record);
+  if (state.sessions.length > 100) state.sessions.length = 100;
+
+  saveState();
+  playSound('finish');
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function showErrorFeedback() {
+  const card = $('#practiceCard');
+  const char = $('#focusChar');
+  if (card) {
+    card.classList.remove('is-flash');
+    void card.offsetWidth;
+    card.classList.add('is-error', 'is-flash');
+    window.setTimeout(() => card.classList.remove('is-error', 'is-flash'), 360);
+  }
+  if (char) {
+    char.classList.remove('char-wrong');
+    void char.offsetWidth;
+    char.classList.add('char-wrong');
+    window.setTimeout(() => char.classList.remove('char-wrong'), 340);
+  }
+}
+
+/* =========================================================
+   Sound
+   ========================================================= */
+
+function ensureAudio() {
+  if (state.settings.sound === false) return null;
+  try {
+    if (!audioContext) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      audioContext = new Ctx();
+    }
+    if (audioContext.state === 'suspended') audioContext.resume();
+    return audioContext;
+  } catch (error) {
+    return null;
+  }
+}
+
+function tone(frequency, duration, type, gain, delay = 0) {
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  try {
+    const now = ctx.currentTime + delay;
+    const oscillator = ctx.createOscillator();
+    const volume = ctx.createGain();
+    oscillator.type = type;
+    oscillator.frequency.setValueAtTime(frequency, now);
+    volume.gain.setValueAtTime(0.0001, now);
+    volume.gain.exponentialRampToValueAtTime(gain, now + 0.006);
+    volume.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    oscillator.connect(volume);
+    volume.connect(ctx.destination);
+    oscillator.start(now);
+    oscillator.stop(now + duration + 0.02);
+  } catch (error) {
+    // Audio is optional; never let it interrupt practice.
+  }
+}
+
+function playSound(kind) {
+  if (!state.settings.sound) return;
+  if (kind === 'click') {
+    tone(740, 0.035, 'sine', 0.016);
+    tone(1040, 0.025, 'sine', 0.007, 0.012);
+  } else if (kind === 'error') {
+    tone(146, 0.11, 'square', 0.018);
+  } else if (kind === 'finish') {
+    tone(523.25, 0.18, 'sine', 0.024);
+    tone(659.25, 0.18, 'sine', 0.024, 0.1);
+    tone(783.99, 0.34, 'sine', 0.026, 0.2);
+  }
+}
+
+/* =========================================================
+   Toast & dialogs
+   ========================================================= */
+
+function showToast(message, variant = '') {
+  if (!toast) return;
+  window.clearTimeout(toastTimer);
+  toast.textContent = message;
+  toast.classList.toggle('is-accent', variant === 'accent');
+  toast.classList.add('is-visible');
+  toastTimer = window.setTimeout(() => toast.classList.remove('is-visible'), 2400);
+}
+
+function syncSettingsUI() {
+  const hintSwitch = $('#hintSwitch');
+  const soundSwitch = $('#soundSwitch');
+  const themeSwitch = $('#themeSwitch');
+  if (hintSwitch) hintSwitch.setAttribute('aria-checked', String(state.settings.hints));
+  if (soundSwitch) soundSwitch.setAttribute('aria-checked', String(state.settings.sound));
+  if (themeSwitch) themeSwitch.setAttribute('aria-checked', String(state.settings.theme === 'dark'));
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = state.settings.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', state.settings.theme === 'dark' ? '#171914' : '#f3efe5');
+  syncSettingsUI();
+}
+
+function openSettings() {
+  pauseSession();
+  saveState();
+  syncSettingsUI();
+  if (settingsDialog && !settingsDialog.open) settingsDialog.showModal();
+}
+
+function openResetDialog() {
+  pauseSession();
+  saveState();
+  if (settingsDialog?.open) settingsDialog.close();
+  if (resetDialog && !resetDialog.open) resetDialog.showModal();
+}
+
+function resetProgress() {
+  const settings = { ...state.settings };
+  const fresh = defaultState();
+  fresh.settings = settings;
+  Object.assign(state, fresh);
+  levelId = 1;
+  session = createSession(1);
+  view = 'practice';
+  lastRenderIndex = -1;
+  syncViewHash();
+  saveState();
+  applyTheme();
+  render();
+  if (resetDialog?.open) resetDialog.close();
+  showToast('进度已清除，从第 1 阶重新开始。', 'accent');
+}
+
+function openRangeDialog() {
+  pauseSession();
+  saveState();
+  const current = session?.mode === 'custom' ? session.customRange : normalizeRange(state.customRange);
+  const fallbackLevel = session?.mode === 'level' ? getLevel(session.levelId) : getLevel(levelId);
+  const range = current || { start: fallbackLevel.start, end: fallbackLevel.end };
+  const startInput = $('#rangeStart');
+  const endInput = $('#rangeEnd');
+  if (startInput) startInput.value = String(range.start);
+  if (endInput) endInput.value = String(range.end);
+  const backButton = $('#rangeBack');
+  if (backButton) backButton.textContent = session?.mode === 'custom' ? '返回十阶路线' : '取消';
+  updateRangePreview();
+  if (rangeDialog && !rangeDialog.open) rangeDialog.showModal();
+}
+
+function updateRangePreview() {
+  const startInput = $('#rangeStart');
+  const endInput = $('#rangeEnd');
+  const summary = $('#rangeSummary');
+  const preview = $('#rangePreview');
+  const error = $('#rangeError');
+  if (!startInput || !endInput || !summary || !preview) return;
+  const rawStart = Number(startInput.value);
+  const rawEnd = Number(endInput.value);
+  const valid = Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawStart >= 1 && rawStart <= TOTAL_CHARS && rawEnd >= 1 && rawEnd <= TOTAL_CHARS;
+  if (!valid) {
+    summary.innerHTML = '<span class="range-summary-bad">请输入 1–500 之间的字频序号。</span>';
+    preview.innerHTML = '';
+    if (error) error.hidden = true;
+    $$('.range-preset').forEach((button) => button.classList.remove('is-active'));
+    return;
+  }
+  const range = normalizeRange({ start: rawStart, end: rawEnd });
+  const count = range.end - range.start + 1;
+  const groups = Math.max(1, Math.ceil(count / SESSION_SIZE));
+  const first = CHARACTERS[range.start - 1];
+  const last = CHARACTERS[range.end - 1];
+  summary.innerHTML = `将练习 <b>${count}</b> 字 · <b>${groups}</b> 组 · 从「${first.char}」（#${pad3(first.rank)}）到「${last.char}」（#${pad3(last.rank)}）`;
+  const slice = CHARACTERS.slice(range.start - 1, Math.min(range.end, range.start - 1 + 14));
+  preview.innerHTML = slice.map((item) => `<span class="range-preview-char">${item.char}</span>`).join('')
+    + (count > 14 ? `<span class="range-preview-more">+${count - 14}</span>` : '');
+  if (error) error.hidden = true;
+  $$('.range-preset').forEach((button) => {
+    button.classList.toggle('is-active', button.dataset.rangePreset === `${range.start}-${range.end}`);
+  });
+}
+
+function applyRangeSelection() {
+  const startInput = $('#rangeStart');
+  const endInput = $('#rangeEnd');
+  const error = $('#rangeError');
+  const rawStart = Number(startInput?.value);
+  const rawEnd = Number(endInput?.value);
+  if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd) || rawStart < 1 || rawStart > TOTAL_CHARS || rawEnd < 1 || rawEnd > TOTAL_CHARS) {
+    if (error) {
+      error.hidden = false;
+      error.textContent = `请输入 1–${TOTAL_CHARS} 之间的字频序号。`;
+    }
+    return;
+  }
+  const range = normalizeRange({ start: rawStart, end: rawEnd });
+  if (rangeDialog?.open) rangeDialog.close();
+  startCustomSession(range, 0);
+  showToast(`自定义范围 ${pad3(range.start)}–${pad3(range.end)} 已开始。`, 'accent');
+}
+
+function returnToLevelRoute() {
+  if (rangeDialog?.open) rangeDialog.close();
+  if (session?.mode === 'level') return;
+  const target = clamp(Number(state.activeLevel) || 1, 1, MAX_LEVEL);
+  startLevel(target);
+}
+
+function initRangeDialog() {
+  if (!rangeDialog) return;
+  const startInput = $('#rangeStart');
+  const endInput = $('#rangeEnd');
+  if (startInput) startInput.addEventListener('input', updateRangePreview);
+  if (endInput) endInput.addEventListener('input', updateRangePreview);
+  $$('.range-preset').forEach((button) => {
+    button.addEventListener('click', () => {
+      const [start, end] = String(button.dataset.rangePreset || '').split('-').map(Number);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+      if (startInput) startInput.value = String(start);
+      if (endInput) endInput.value = String(end);
+      updateRangePreview();
+    });
+  });
+  if ($('#rangeApply')) $('#rangeApply').addEventListener('click', applyRangeSelection);
+  if ($('#rangeBack')) $('#rangeBack').addEventListener('click', returnToLevelRoute);
+  rangeDialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      applyRangeSelection();
+    }
+  });
+}
+
+function toggleHints() {
+  state.settings.hints = !state.settings.hints;
+  saveState();
+  render();
+}
+
+function toggleSound() {
+  state.settings.sound = !state.settings.sound;
+  saveState();
+  syncSettingsUI();
+  if (state.settings.sound) {
+    ensureAudio();
+    playSound('click');
+  }
+  render();
+}
+
+function toggleTheme() {
+  state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
+  saveState();
+  applyTheme();
+  render();
+}
+
+/* =========================================================
+   Derived statistics
+   ========================================================= */
+
+function completedLevelCount() {
+  return LEVELS.filter((level) => Boolean(state.levels[String(level.id)]?.completed)).length;
+}
+
+function todayChars() {
+  const key = todayKey();
+  return state.sessions.reduce((total, record) => {
+    if (!record?.ts || dateKey(new Date(record.ts)) !== key) return total;
+    return total + (Number(record.chars) || 0);
+  }, 0);
+}
+
+function bestCpm() {
+  return state.sessions.reduce((best, record) => Math.max(best, Number(record.cpm) || 0), 0);
+}
+
+function averageAccuracy() {
+  let correct = 0;
+  let total = 0;
+  for (const record of state.sessions) {
+    correct += Number(record.correctKeys) || 0;
+    total += (Number(record.correctKeys) || 0) + (Number(record.errors) || 0);
+  }
+  return total ? (correct / total) * 100 : 0;
+}
+
+function practiceStreak() {
+  const days = new Set(state.sessions.map((record) => dateKey(new Date(record.ts))));
+  if (!days.size) return 0;
+  let cursor = new Date();
+  if (!days.has(dateKey(cursor))) {
+    cursor.setDate(cursor.getDate() - 1);
+    if (!days.has(dateKey(cursor))) return 0;
+  }
+  let streak = 0;
+  while (days.has(dateKey(cursor))) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function allCharStats() {
+  const rows = [];
+  for (const level of LEVELS) {
+    const levelStat = state.levels[String(level.id)];
+    if (!levelStat?.charStats) continue;
+    for (const [char, stat] of Object.entries(levelStat.charStats)) {
+      if (!stat) continue;
+      rows.push({
+        char,
+        seen: Number(stat.seen) || 0,
+        errors: Number(stat.errors) || 0,
+        levelId: level.id,
+        meta: CHAR_BY_CHAR.get(char),
+      });
+    }
+  }
+  return rows;
+}
+
+/* =========================================================
+   Shared renderers
+   ========================================================= */
+
+function levelStatus(level) {
+  const stat = state.levels[String(level.id)];
+  if (stat?.completed) return 'complete';
+  if (level.id > state.unlockedLevel) return 'locked';
+  if (session?.mode === 'level' && level.id === session.levelId && view === 'practice') return 'active';
+  return 'open';
+}
+
+function renderSidebar() {
+  const completed = completedLevelCount();
+  const isCustomActive = session?.mode === 'custom';
+  const activeId = isCustomActive ? null : (session?.levelId || levelId);
+  const routePercent = (completed / MAX_LEVEL) * 100;
+  const activeLevel = activeId ? getLevel(activeId) : null;
+  const customInfo = customGroupInfo(session);
+  const savedRange = normalizeRange(state.customRange);
+  const customLabel = isCustomActive && customInfo
+    ? `${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}`
+    : savedRange
+      ? `${pad3(savedRange.start)}–${pad3(savedRange.end)}`
+      : '按字频选择区间';
+  const customMark = isCustomActive
+    ? session?.finished
+      ? session.rangeCompleted ? '范围完成' : '已保存'
+      : '进行中'
+    : '设置';
+
+  return `
+    <aside class="sidebar" aria-label="主导航">
+      <button class="brand" type="button" data-action="brand" aria-label="回到练习">
+        <span class="brand-mark">鹤</span>
+        <span class="brand-copy">
+          <strong>鹤字</strong>
+          <span>小鹤双拼 · 字频练习</span>
+        </span>
+      </button>
+
+      <nav class="nav" aria-label="页面">
+        <button class="nav-item ${view === 'practice' ? 'is-active' : ''}" type="button" data-nav="practice">
+          ${icon('practice')}<span>练习</span><span class="nav-shortcut">01</span>
+        </button>
+        <button class="nav-item ${view === 'keymap' ? 'is-active' : ''}" type="button" data-nav="keymap">
+          ${icon('keymap')}<span>键位图</span><span class="nav-shortcut">02</span>
+        </button>
+        <button class="nav-item ${view === 'stats' ? 'is-active' : ''}" type="button" data-nav="stats">
+          ${icon('stats')}<span>学习数据</span><span class="nav-shortcut">03</span>
+        </button>
+      </nav>
+
+      <div class="level-nav">
+        <div class="section-label">
+          <span>字频路线</span>
+          <span>${completed} / ${MAX_LEVEL}</span>
+        </div>
+        <button class="custom-route ${isCustomActive ? 'is-active' : ''}" type="button" data-action="range" title="自定义要练习的字频范围">
+          <span class="custom-route-icon">${icon('sliders')}</span>
+          <span class="custom-route-copy">
+            <strong>自定义范围</strong>
+            <small>${customLabel}</small>
+          </span>
+          <span class="custom-route-mark">${customMark}</span>
+        </button>
+        <div class="level-list">
+          ${LEVELS.map((level) => {
+            const status = levelStatus(level);
+            const stat = state.levels[String(level.id)];
+            const isActive = level.id === activeId;
+            const mark =
+              status === 'complete'
+                ? `<span class="level-mark">${icon('check')}</span>`
+                : status === 'locked'
+                  ? `<span class="level-mark">${icon('lock')}</span>`
+                  : isActive
+                    ? '<span class="level-mark"><span class="level-dot"></span></span>'
+                    : '<span class="level-mark"></span>';
+            return `
+              <button
+                class="level-item ${isActive ? 'is-active' : ''} ${status === 'complete' ? 'is-complete' : ''} ${status === 'locked' ? 'is-locked' : ''}"
+                type="button"
+                data-level="${level.id}"
+                aria-current="${isActive ? 'step' : 'false'}"
+                aria-disabled="${status === 'locked'}"
+                title="${status === 'locked' ? '完成上一阶后解锁' : `${level.title} · 字频 ${levelRange(level)}${stat?.bestCpm ? ` · 最佳 ${formatCpm(stat.bestCpm)} 字/分` : ''}`}"
+              >
+                <span class="level-index">${pad2(level.id)}</span>
+                <span class="level-copy">
+                  <strong>${level.title}</strong>
+                  <small>${levelRange(level)}</small>
+                </span>
+                ${mark}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="route-progress">
+          <span>路线进度</span>
+          <b>${completed} / ${MAX_LEVEL} 阶</b>
+        </div>
+        <div class="route-track" aria-hidden="true"><i style="width:${routePercent}%"></i></div>
+        <p class="sidebar-note">${isCustomActive && customInfo
+          ? session?.finished && session.rangeCompleted
+            ? `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 范围完成`
+            : `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 第 ${customInfo.groupNumber}/${customInfo.groupCount} 组`
+          : activeLevel
+            ? `当前：第 ${pad2(activeLevel.id)} 阶 · ${activeLevel.title}`
+            : '从最高频的 50 个字开始'}</p>
+        <p class="sidebar-note">字频 500 · 小鹤双拼 · 本地保存</p>
+      </div>
+    </aside>
+  `;
+}
+
+function renderTopbar() {
+  const level = session?.mode === 'level' ? getLevel(session.levelId) : getLevel(levelId);
+  const customInfo = customGroupInfo(session);
+  const pageName = view === 'practice'
+    ? customInfo
+      ? `自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}`
+      : `第 ${pad2(level.id)} 阶`
+    : view === 'keymap'
+      ? '键位图'
+      : '学习数据';
+  const today = todayChars();
+  const best = bestCpm();
+  return `
+    <header class="topbar">
+      <div class="breadcrumb">
+        <span>鹤字</span><span class="slash">/</span><b>${pageName}</b>
+      </div>
+      <div class="topbar-right">
+        <div class="top-stat"><span>今日</span><b>${today}</b><small>字</small></div>
+        <div class="top-stat"><span>最佳</span><b>${best ? formatCpm(best) : '—'}</b><small>字/分</small></div>
+        <button class="icon-button" type="button" data-action="theme" aria-label="${state.settings.theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}">
+          ${icon(state.settings.theme === 'dark' ? 'sun' : 'moon')}
+        </button>
+        <button class="icon-button" type="button" data-action="settings" aria-label="打开练习设置">
+          ${icon('settings')}
+        </button>
+      </div>
+    </header>
+  `;
+}
+
+function renderPageHead({ eyebrow, title, levelTitle = '', description, routeIcon = 'route', routeStrong, routeSmall }) {
+  return `
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">${eyebrow}</div>
+        <h1>${title}${levelTitle ? `<span class="level-title">${levelTitle}</span>` : ''}</h1>
+        <p>${description}</p>
+      </div>
+      <div class="head-route">
+        <span class="head-route-icon">${icon(routeIcon)}</span>
+        <div>
+          <strong>${routeStrong}</strong>
+          <small>${routeSmall}</small>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderMobileLevels() {
+  const isCustomActive = session?.mode === 'custom';
+  const activeId = isCustomActive ? null : (session?.levelId || levelId);
+  const customInfo = customGroupInfo(session);
+  const savedRange = normalizeRange(state.customRange);
+  const customLabel = customInfo
+    ? `${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}`
+    : savedRange
+      ? `${pad3(savedRange.start)}–${pad3(savedRange.end)}`
+      : '范围';
+  return `
+    <div class="mobile-levels" aria-label="字频路线">
+      <div class="mobile-levels-head">
+        <span>字频路线 · 500 字</span>
+        <span>${completedLevelCount()} / ${MAX_LEVEL} 阶</span>
+      </div>
+      <div class="mobile-levels-track">
+        ${LEVELS.map((level) => {
+          const stat = state.levels[String(level.id)];
+          const done = Boolean(stat?.completed);
+          const locked = level.id > state.unlockedLevel;
+          const isActive = level.id === activeId;
+          return `
+            <button
+              class="mobile-level ${isActive ? 'is-active' : ''} ${done ? 'is-complete' : ''} ${locked ? 'is-locked' : ''}"
+              type="button"
+              data-level="${level.id}"
+              aria-current="${isActive ? 'step' : 'false'}"
+              aria-disabled="${locked}"
+            >
+              <b>${pad2(level.id)}</b>
+              <small>${levelRange(level)}</small>
+            </button>
+          `;
+        }).join('')}
+        <button
+          class="mobile-level mobile-level-custom ${isCustomActive ? 'is-active' : ''}"
+          type="button"
+          data-action="range"
+          aria-current="${isCustomActive ? 'step' : 'false'}"
+        >
+          <b>自定</b>
+          <small>${customLabel}</small>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function keyboardHTML(mode = 'practice') {
+  return KEY_ROWS.map((row) => `
+    <div class="keyboard-row">
+      ${row.map((letter) => {
+        const info = KEY_MAP[letter];
+        const showInitial = info.initial && info.initial !== letter.toLowerCase();
+        const finalValues = info.finals.map(formatFinal);
+        const finals = finalValues.join(' / ');
+        return `
+          <button
+            class="keycap ${mode === 'keymap' ? 'keymap-key' : 'practice-key'} ${mode === 'keymap' && keymapSelected === letter ? 'is-selected' : ''}"
+            type="button"
+            data-key="${letter}"
+            data-keyboard="${mode}"
+            tabindex="-1"
+            title="${letter} 键 · 韵母 ${finals}"
+            aria-label="${letter} 键${showInitial ? `，声母 ${info.initial}` : ''}，韵母 ${finals}"
+            aria-pressed="${mode === 'keymap' ? String(keymapSelected === letter) : 'false'}"
+          >
+            <span class="keycap-top">
+              <span class="key-letter">${letter}</span>
+              ${showInitial ? `<span class="key-initial">${info.initial}</span>` : ''}
+            </span>
+            <span class="key-final${info.finals.length > 1 ? ' is-multi' : ''}">
+              ${finalValues.map((value) => `<span>${value}</span>`).join('')}
+            </span>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `).join('');
+}
+
+/* =========================================================
+   Practice view
+   ========================================================= */
+
+function renderPracticeView() {
+  const isCustom = session.mode === 'custom';
+  const customInfo = customGroupInfo(session);
+  const level = isCustom ? null : getLevel(session.levelId || levelId);
+  const completed = completedLevelCount();
+  const nextLevel = !isCustom && level.id < MAX_LEVEL ? getLevel(level.id + 1) : null;
+  const nextUnlocked = nextLevel && nextLevel.id <= state.unlockedLevel;
+  const headTitle = isCustom ? '自定义范围' : `第 ${pad2(level.id)} 阶`;
+  const headLevelTitle = isCustom ? `${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}` : level.title;
+  const headDescription = isCustom
+    ? `按字频顺序练习所选区间，每组最多 ${SESSION_SIZE} 字。当前第 ${customInfo.groupNumber} / ${customInfo.groupCount} 组；错键不会前进，直到敲对为止。`
+    : '按字频从高到低，每阶 50 字。完成一组即解锁下一阶；错键不会前进，直到敲对为止。';
+  const routeStrong = isCustom ? `${customInfo.groupNumber} / ${customInfo.groupCount} 组` : `${completed} / ${MAX_LEVEL} 阶`;
+  const routeSmall = isCustom ? `${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 共 ${customInfo.span} 字` : '路线共 500 字';
+  const routeMarkup = isCustom ? `
+    <div class="rail-head"><span>范围</span><span>CUSTOM</span></div>
+    <div class="level-brief">
+      <div><strong>本组</strong><small>${pad3(customInfo.groupStart)}–${pad3(customInfo.groupEnd)} · 第 ${customInfo.groupNumber} 组</small></div>
+      <span>${customInfo.groupNumber}/${customInfo.groupCount}</span>
+    </div>
+    <div class="level-brief">
+      <div><strong>${customInfo.hasNext ? '下一组' : '范围终点'}</strong><small>${customInfo.hasNext ? `${pad3(customInfo.nextGroupStart)}–${pad3(customInfo.nextGroupEnd)}` : `${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} 已到最后`}</small></div>
+      <span class="${customInfo.hasNext ? '' : 'is-done'}">${customInfo.hasNext ? `还剩 ${customInfo.span - customInfo.nextOffset} 字` : '最后一组'}</span>
+    </div>
+  ` : `
+    <div class="rail-head"><span>路线</span><span>ROUTE</span></div>
+    <div class="level-brief">
+      <div><strong>本阶</strong><small>${levelRange(level)} · ${level.title}</small></div>
+      <span>${completed}/${MAX_LEVEL}</span>
+    </div>
+    <div class="level-brief">
+      <div><strong>${nextLevel ? '下一阶' : '终点'}</strong><small>${nextLevel ? `${levelRange(nextLevel)} · ${nextLevel.title}` : '高频 500 字'}</small></div>
+      <span class="${nextUnlocked ? 'is-done' : ''}">${nextLevel ? (nextUnlocked ? '已解锁' : '待解锁') : '登顶'}</span>
+    </div>
+  `;
+
+  return `
+    ${renderPageHead({
+      eyebrow: isCustom ? '自 定 义 练 习 · CUSTOM RANGE' : '字频练习 · FREQUENCY DRILL',
+      title: headTitle,
+      levelTitle: headLevelTitle,
+      description: headDescription,
+      routeIcon: isCustom ? 'sliders' : 'route',
+      routeStrong,
+      routeSmall,
+    })}
+
+    ${renderMobileLevels()}
+
+    <div class="practice-layout">
+      <section class="practice-card" id="practiceCard" aria-label="双拼练习区">
+        <div class="card-top">
+          <span class="status-pill is-idle" id="statusPill"><i></i><span id="statusText">等待开始</span></span>
+          <div class="card-meta">
+            <span>第 <b id="cardPosition">1</b> / ${session.chars.length} 字</span>
+            <span class="dot">·</span>
+            <span>全库 <b id="cardRank">#001</b></span>
+          </div>
+          <div class="card-timer">${icon('clock')}<span id="timer">0:00</span></div>
+        </div>
+        <div class="progress-track" aria-hidden="true"><i id="progressFill"></i></div>
+
+        <div class="char-stage">
+          <div class="halo" aria-hidden="true"></div>
+          <div class="char-caption" id="charCaption">第 1 个 · 字频 #001</div>
+          <div class="focus-char" id="focusChar" aria-live="polite">的</div>
+          <div class="pinyin-row">
+            <span class="pinyin" id="pinyinText">de</span>
+            <span class="pinyin-divider" aria-hidden="true"></span>
+            <span class="spell-code" id="spellCode">DE</span>
+            <span class="multi-badge" id="multiBadge" hidden>多音</span>
+          </div>
+
+          <div class="key-slots" aria-label="双拼编码">
+            <div class="code-slot is-current" id="slot0">
+              <span id="slot0Label">声母</span>
+              <b id="slot0Key">D</b>
+              <small>INITIAL</small>
+            </div>
+            <span class="key-slot-join">+</span>
+            <div class="code-slot" id="slot1">
+              <span id="slot1Label">韵母</span>
+              <b id="slot1Key">E</b>
+              <small>FINAL</small>
+            </div>
+            <span class="slot-equals">=</span>
+            <div class="slot-preview"><span id="slotPreviewText">de</span><small>拼音</small></div>
+          </div>
+          <div class="typing-hint" id="typingHint">按 <kbd class="hint-key">D</kbd> 开始</div>
+        </div>
+
+        <div class="queue-strip">
+          <span class="queue-label">接下来</span>
+          <div class="queue-chars" id="queueChars"></div>
+        </div>
+
+        <div class="keyboard-panel">
+          <div class="keyboard-head">
+            <span>小鹤双拼键盘 · 可点击</span>
+            <span class="keyboard-legend">
+              <span><i class="legend-dot"></i>下一键</span>
+              <span><i class="legend-dot is-soft"></i>本字另一键</span>
+            </span>
+          </div>
+          <div class="keyboard" id="practiceKeyboard">${keyboardHTML('practice')}</div>
+        </div>
+
+        <div class="card-actions">
+          <button class="action-button" type="button" data-action="restart">${icon('refresh')}重新开始</button>
+          <button class="action-button" type="button" data-action="skip">${icon('skip')}跳过此字</button>
+          <button class="action-button" type="button" data-action="range">${icon('sliders')}词频范围</button>
+          <span class="action-spacer"></span>
+          <button class="action-button ${state.settings.sound ? 'is-on' : ''}" type="button" data-action="sound">
+            ${icon(state.settings.sound ? 'volume' : 'volumeOff')}声音
+          </button>
+          <button class="action-button ${state.settings.hints ? 'is-on' : ''}" type="button" data-action="hints">
+            ${icon(state.settings.hints ? 'eye' : 'eyeOff')}提示
+          </button>
+        </div>
+      </section>
+
+      <aside class="practice-rail" aria-label="练习信息">
+        <div class="rail-card">
+          <div class="rail-head"><span>实时</span><span>LIVE</span></div>
+          <div class="live-speed"><strong id="liveCpm">0</strong><span>字 / 分</span></div>
+          <div class="live-split">
+            <div><span>准确率</span><b id="liveAccuracy">100%</b></div>
+            <div><span>错键</span><b id="liveErrors">0</b></div>
+          </div>
+        </div>
+
+        <div class="rail-card">
+          <div class="rail-head"><span>字频坐标</span><span>RANK</span></div>
+          <div class="rank-number"><span id="rankNumber">001</span><small>/ 500</small></div>
+          <div class="rank-track" aria-hidden="true"><i id="rankTrackFill"></i></div>
+          <p id="rankCopy">前 1 个高频字，累计覆盖约 4.09% 的现代汉语文本。</p>
+        </div>
+
+        <div class="rail-card">
+          <div class="rail-head"><span>本字拆解</span><span>KEY</span></div>
+          <div class="tip-lines" id="tipLines"></div>
+          <p class="tip-note" id="multiText" hidden></p>
+        </div>
+
+        <div class="rail-card">
+          ${routeMarkup}
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
+function syncPractice() {
+  if (!session || view !== 'practice' || session.finished) return;
+  const char = currentChar();
+  if (!char) return;
+  const code = currentCode();
+  const displayPinyin = displayPinyinFor(char, code);
+  const position = session.keyIndex;
+  const { initial, final } = splitPinyin(displayPinyin);
+  const finalDisplay = formatFinal(final);
+  const statusPill = $('#statusPill');
+  const statusText = $('#statusText');
+  const focusChar = $('#focusChar');
+  const progressFill = $('#progressFill');
+  const timer = $('#timer');
+
+  if (statusPill) statusPill.classList.toggle('is-idle', !session.started);
+  if (statusText) statusText.textContent = session.started ? '练习中' : '等待开始';
+  if ($('#cardPosition')) $('#cardPosition').textContent = String(session.index + 1);
+  if ($('#cardRank')) $('#cardRank').textContent = `#${pad3(char.rank)}`;
+  if ($('#charCaption')) $('#charCaption').textContent = `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}`;
+  if (focusChar) focusChar.textContent = char.char;
+  if ($('#pinyinText')) $('#pinyinText').textContent = displayPinyin;
+  if ($('#spellCode')) $('#spellCode').textContent = state.settings.hints ? code : '· ·';
+  if (progressFill) progressFill.style.width = `${(session.index / session.chars.length) * 100}%`;
+  if (timer) timer.textContent = formatDuration(getElapsed());
+
+  const multiBadge = $('#multiBadge');
+  if (multiBadge) {
+    const hasAlternatives = char.alts?.length && state.settings.hints;
+    multiBadge.hidden = !hasAlternatives;
+    if (hasAlternatives) {
+      multiBadge.title = `多音字。也接受：${char.altPinyin.join(' / ')}（${char.alts.join(' / ')}）`;
+      multiBadge.textContent = '多音';
+    }
+  }
+
+  if (focusChar && session.index !== lastRenderIndex) {
+    lastRenderIndex = session.index;
+    focusChar.classList.remove('char-pop');
+    void focusChar.offsetWidth;
+    focusChar.classList.add('char-pop');
+  }
+
+  if ($('#slot0Label')) $('#slot0Label').textContent = initial ? '声母' : '首键';
+  if ($('#slot1Label')) $('#slot1Label').textContent = '韵母';
+
+  [
+    { index: 0, el: $('#slot0'), keyEl: $('#slot0Key') },
+    { index: 1, el: $('#slot1'), keyEl: $('#slot1Key') },
+  ].forEach((slot) => {
+    if (!slot.el || !slot.keyEl) return;
+    const isFilled = position > slot.index;
+    const isCurrent = position === slot.index;
+    slot.el.classList.toggle('is-filled', isFilled);
+    slot.el.classList.toggle('is-current', isCurrent);
+    slot.keyEl.textContent = state.settings.hints ? code[slot.index] : '?';
+  });
+
+  if ($('#slotPreviewText')) $('#slotPreviewText').textContent = displayPinyin;
+
+  const hint = $('#typingHint');
+  if (hint) {
+    if (!state.settings.hints) {
+      hint.innerHTML = '键位提示已关闭 · 凭记忆输入两键';
+    } else if (position === 0) {
+      hint.innerHTML = `按 <kbd class="hint-key">${code[0]}</kbd> ${initial ? '输入声母' : '输入首键'}`;
+    } else {
+      hint.innerHTML = `再按 <kbd class="hint-key">${code[1]}</kbd> 输入韵母`;
+    }
+  }
+
+  const keys = $$('#practiceKeyboard .keycap');
+  keys.forEach((keyEl) => {
+    keyEl.classList.remove('is-target', 'is-secondary', 'is-done');
+    if (!state.settings.hints) return;
+    const letter = keyEl.dataset.key;
+    if (letter === code[position]) {
+      keyEl.classList.add('is-target');
+    } else if (position === 0 && letter === code[1] && code[1] !== code[0]) {
+      keyEl.classList.add('is-secondary');
+    } else if (position === 1 && letter === code[0] && code[0] !== code[1]) {
+      keyEl.classList.add('is-done');
+    }
+  });
+
+  const { cpm, accuracy } = liveStats();
+  if ($('#liveCpm')) $('#liveCpm').textContent = String(formatLiveCpm(cpm));
+  if ($('#liveAccuracy')) $('#liveAccuracy').textContent = `${formatPct(accuracy)}%`;
+  if ($('#liveErrors')) $('#liveErrors').textContent = String(session.errors);
+
+  if ($('#rankNumber')) $('#rankNumber').textContent = String(char.rank).padStart(3, '0');
+  if ($('#rankTrackFill')) $('#rankTrackFill').style.width = `${(char.rank / TOTAL_CHARS) * 100}%`;
+  if ($('#rankCopy')) {
+    $('#rankCopy').innerHTML = `前 ${char.rank} 个高频字，累计覆盖约 <b>${char.cum.toFixed(2)}%</b> 的现代汉语文本。`;
+  }
+
+  const queue = session.chars.slice(session.index + 1, session.index + 10);
+  const queueEl = $('#queueChars');
+  if (queueEl) {
+    queueEl.innerHTML = queue.length
+      ? queue.map((item) => `<span class="queue-char" title="字频 #${pad3(item.rank)} · ${item.pinyin} · ${item.code}">${item.char}</span>`).join('')
+      : `<span class="queue-end">${session.mode === 'custom' ? '本组最后一字' : '本阶最后一字'}</span>`;
+  }
+
+  const tipLines = $('#tipLines');
+  if (tipLines) {
+    if (!state.settings.hints) {
+      tipLines.innerHTML = '<div class="tip-line"><b>提示已关闭</b><span>凭记忆输入</span></div>';
+    } else if (!initial) {
+      tipLines.innerHTML = `
+        <div class="tip-line"><b>零声母</b><span>${displayPinyin}</span><span class="arrow">·</span><span>首键</span><kbd>${code[0]}</kbd></div>
+        <div class="tip-line"><b>韵母键</b><span>${finalDisplay}</span><span class="arrow">→</span><kbd>${code[1]}</kbd></div>
+      `;
+    } else {
+      tipLines.innerHTML = `
+        <div class="tip-line"><b>声母</b><span>${initial}</span><span class="arrow">→</span><kbd>${code[0]}</kbd></div>
+        <div class="tip-line"><b>韵母</b><span>${finalDisplay}</span><span class="arrow">→</span><kbd>${code[1]}</kbd></div>
+      `;
+    }
+  }
+
+  const multiText = $('#multiText');
+  if (multiText) {
+    if (char.alts?.length) {
+      multiText.hidden = false;
+      multiText.innerHTML = `多音字，也接受 <span class="alt-pinyin">${char.altPinyin.map(formatFinal).join(' / ')}</span>。`;
+    } else {
+      multiText.hidden = true;
+      multiText.textContent = '';
+    }
+  }
+}
+
+/* =========================================================
+   Finish view
+   ========================================================= */
+
+function renderFinishView() {
+  const isCustom = session.mode === 'custom';
+  const customInfo = isCustom ? customGroupInfo(session) : null;
+  const level = isCustom ? null : getLevel(session.levelId);
+  const nextLevel = !isCustom && level.id < MAX_LEVEL ? getLevel(level.id + 1) : null;
+  const nextAvailable = nextLevel && nextLevel.id <= state.unlockedLevel;
+  const nextLevelChars = nextAvailable ? getLevelChars(nextLevel.id).slice(0, 9) : [];
+  const levelStat = !isCustom ? getLevelStat(session.levelId) : null;
+  const isFinal = !isCustom && session.levelId === MAX_LEVEL;
+
+  let title;
+  let subtitle;
+  let headTitle;
+  let headLevelTitle;
+  let headDescription;
+  let routeStrong;
+  let routeSmall;
+  let finishTopline;
+  let previewLabel = '';
+  let previewChars = [];
+  let actions = '';
+
+  if (isCustom) {
+    const { range, span, groupNumber, groupCount } = customInfo;
+    const startChar = CHARACTERS[range.start - 1];
+    const endChar = CHARACTERS[range.end - 1];
+    const completedRange = Boolean(session.rangeCompleted);
+    const nextOffset = session.nextCustomOffset ?? state.customOffset;
+    const nextStart = range.start + nextOffset;
+    const nextEnd = Math.min(range.end, nextStart + SESSION_SIZE - 1);
+    const remaining = Math.max(0, span - nextOffset);
+
+    headTitle = '自定义范围';
+    headLevelTitle = `${pad3(range.start)}–${pad3(range.end)}`;
+    headDescription = `本组 ${session.chars.length} 字已完成。所选区间按字频顺序分组，一组结束后继续下一组。`;
+    routeStrong = `${groupNumber} / ${groupCount} 组`;
+    routeSmall = `${pad3(range.start)}–${pad3(range.end)} · 共 ${span} 字`;
+    finishTopline = `CUSTOM ${pad3(range.start)}–${pad3(range.end)} · CLEARED`;
+    title = completedRange
+      ? `<em>${span}</em> 字，范围完成。`
+      : `第 ${pad2(groupNumber)} 组，<em>完成</em>。`;
+    subtitle = completedRange
+      ? `从「${startChar.char}」到「${endChar.char}」，${span} 个字的自定义范围已经练完。可以再来一轮，或重新选择区间。`
+      : `下一组 ${pad3(nextStart)}–${pad3(nextEnd)} 已准备好，还剩 ${remaining} 字。也可以先重练本组，把节奏压实。`;
+
+    if (!completedRange) {
+      previewLabel = '下一组预览';
+      previewChars = CHARACTERS.slice(nextStart - 1, nextStart - 1 + 9);
+      actions = `
+        <button class="button primary" type="button" data-action="next-custom">继续下一组 ${icon('arrow')}</button>
+        <button class="button ghost" type="button" data-action="replay">再练本组</button>
+        <button class="text-button" type="button" data-action="range">${icon('sliders')}调整范围</button>
+        <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>
+      `;
+    } else {
+      actions = `
+        <button class="button primary" type="button" data-action="restart-custom">再练一轮 ${icon('refresh')}</button>
+        <button class="button ghost" type="button" data-action="range">调整范围</button>
+        <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>
+      `;
+    }
+  } else {
+    headTitle = `第 ${pad2(level.id)} 阶`;
+    headLevelTitle = level.title;
+    headDescription = '完成 50 个字，就完成一阶。速度和准确率会保存到学习数据。';
+    routeStrong = `${completedLevelCount()} / ${MAX_LEVEL} 阶`;
+    routeSmall = '路线共 500 字';
+    finishTopline = `STAGE ${pad2(session.levelId)} · CLEARED`;
+    title = isFinal
+      ? '<em>五百</em>字，通关。'
+      : `第 ${pad2(session.levelId)} 阶，<em>完成</em>。`;
+    subtitle = isFinal
+      ? `从「的」到「列」，你已经走完最高频的 500 个汉字。此后每一次重练，都是把速度磨进肌肉记忆。`
+      : session.nextLevelId
+        ? `第 ${pad2(nextLevel.id)} 阶「${nextLevel.title}」已解锁，接下来是字频 ${levelRange(nextLevel)}。`
+        : `这一阶已练习 ${levelStat.attempts} 次，最好成绩 ${formatCpm(levelStat.bestCpm)} 字/分。继续打磨准确率。`;
+    if (nextAvailable) {
+      previewLabel = '下一阶预览';
+      previewChars = nextLevelChars;
+    }
+    actions = nextAvailable
+      ? `<button class="button primary" type="button" data-action="next-level" data-level="${nextLevel.id}">进入第 ${pad2(nextLevel.id)} 阶 ${icon('arrow')}</button>
+         <button class="button ghost" type="button" data-action="replay">再练一组</button>
+         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`
+      : `<button class="button primary" type="button" data-action="replay">再练一遍 ${icon('refresh')}</button>
+         ${isFinal ? '<button class="button ghost" type="button" data-level="1">回到第 1 阶</button>' : ''}
+         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`;
+  }
+
+  return `
+    ${renderPageHead({
+      eyebrow: '阶 段 结 算 · SESSION COMPLETE',
+      title: headTitle,
+      levelTitle: headLevelTitle,
+      description: headDescription,
+      routeIcon: 'check',
+      routeStrong,
+      routeSmall,
+    })}
+
+    ${renderMobileLevels()}
+
+    <section class="finish-panel" aria-labelledby="finishTitle">
+      <div class="finish-topline">
+        <span>${finishTopline}</span>
+        <span>${session.isBestCpm ? 'NEW BEST' : 'SAVED'}</span>
+      </div>
+      <h2 class="finish-title" id="finishTitle">${title}</h2>
+      <p class="finish-sub">${subtitle}</p>
+
+      <div class="finish-stats">
+        <div class="finish-stat ${session.isBestCpm ? 'is-best' : ''}">
+          <span>速度</span><strong>${formatCpm(session.cpm)}<small>字/分</small></strong>
+        </div>
+        <div class="finish-stat ${session.isBestAccuracy ? 'is-best' : ''}">
+          <span>准确率</span><strong>${formatPct(session.accuracy)}<small>%</small></strong>
+        </div>
+        <div class="finish-stat">
+          <span>用时</span><strong>${formatDuration(session.durationMs)}</strong>
+        </div>
+        <div class="finish-stat">
+          <span>错键</span><strong>${session.errors}</strong>
+        </div>
+      </div>
+
+      ${previewChars.length ? `
+        <div class="finish-next">
+          <span class="next-preview-label">${previewLabel}</span>
+          <div class="next-preview">
+            ${previewChars.map((item) => `<span class="next-preview-char">${item.char}</span>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="finish-actions">
+        ${actions}
+      </div>
+      <span class="finish-seal" aria-hidden="true">鹤</span>
+    </section>
+  `;
+}
+
+/* =========================================================
+   Keymap view
+   ========================================================= */
+
+function exampleFor(letter, position) {
+  return CHARACTERS.find((item) => item.code[position] === letter) || null;
+}
+
+function exampleForFinal(letter) {
+  const finals = (KEY_MAP[letter]?.finals || []).map((final) => final.replace(/ü/g, 'v'));
+  return CHARACTERS.find((item) => {
+    if (item.code[1] !== letter) return false;
+    return finals.includes(splitPinyin(item.pinyin).final);
+  }) || null;
+}
+
+function exampleMarkup(example, label) {
+  if (!example) {
+    return `<div class="empty-example">暂无可展示的高频例字</div>`;
+  }
+  return `
+    <div class="example-line">
+      <span class="example-char">${example.char}</span>
+      <span class="example-copy">
+        <b>${example.pinyin} · ${label}</b>
+        <small>字频 #${pad3(example.rank)}</small>
+      </span>
+      <span class="example-code">${example.code}</span>
+    </div>
+  `;
+}
+
+function renderKeyDetail(letter) {
+  const info = KEY_MAP[letter] || KEY_MAP.Q;
+  const special = ['zh', 'ch', 'sh'].includes(info.initial);
+  const initialExample = info.initial ? exampleFor(letter, 0) : null;
+  const finalExample = exampleForFinal(letter);
+  const finals = info.finals.map(formatFinal);
+  return `
+    <div class="key-detail-top">
+      <div class="key-token">${letter}</div>
+      <div class="key-detail-copy">
+        <span>${info.finals.length > 1 ? 'DUAL FINALS' : 'FINAL KEY'}</span>
+        <h2>${finals.join(' / ')} <small>韵母键</small></h2>
+      </div>
+    </div>
+
+    <div class="key-detail-section">
+      <div class="key-detail-label"><span>声母</span><span>INITIAL</span></div>
+      ${info.initial
+        ? `<p class="key-detail-initial-rule">${info.initial}${special ? ' · 特殊声母' : ' · 同名字母键'}</p>${exampleMarkup(initialExample, '声母 ' + info.initial)}`
+        : '<p class="empty-example">此键不承担声母，只作为韵母键。</p>'}
+    </div>
+
+    <div class="key-detail-section">
+      <div class="key-detail-label"><span>韵母</span><span>FINAL</span></div>
+      ${exampleMarkup(finalExample, '韵母 ' + (finalExample ? formatFinal(splitPinyin(finalExample.pinyin).final) : finals[0]))}
+      <div class="final-cloud">
+        ${finals.map((final) => `<span class="final-chip">${final}<b>${letter}</b></span>`).join('')}
+      </div>
+    </div>
+
+    <div class="key-detail-section">
+      <div class="key-detail-label"><span>说明</span><span>RULE</span></div>
+      <p class="key-detail-rule">
+        ${special
+          ? `小鹤方案把 zh、ch、sh 分别放在 V、I、U 上，所以这个键既是声母 ${info.initial}，也是韵母 ${finals.join(' / ')}。`
+          : info.initial
+            ? `声母 ${info.initial} 与韵母 ${finals.join(' / ')} 共用 ${letter} 键，双拼时按声母与韵母各一次。`
+            : `此键只承担韵母 ${finals.join(' / ')}。当前面没有声母时，按零声母规则用首字母补齐第一键，第二键仍落在这里。`}
+      </p>
+    </div>
+  `;
+}
+
+function renderKeymapView() {
+  const finalEntries = KEY_ROWS.flat().flatMap((letter) =>
+    KEY_MAP[letter].finals.map((final) => ({ final, letter }))
+  );
+
+  return `
+    ${renderPageHead({
+      eyebrow: '键 位 参 考 · LAYOUT',
+      title: '小鹤双拼',
+      levelTitle: '键位图',
+      description: '声母落在同名字母上，zh / ch / sh 分别移入 V / I / U；所有复韵母被压缩到 26 个字母键中。两键一字。',
+      routeIcon: 'keymap',
+      routeStrong: '26 键',
+      routeSmall: `${finalEntries.length} 个韵母映射 · 两键一字`,
+    })}
+
+    <div class="keymap-layout">
+      <section class="keymap-card" aria-label="小鹤双拼键盘">
+        <div class="keyboard">${keyboardHTML('keymap')}</div>
+        <div class="keymap-note">
+          <span><i class="legend-dot"></i>点击任意键查看例字与拆解</span>
+          <span>上排小字：特殊声母 · 下排：韵母</span>
+        </div>
+      </section>
+      <aside class="key-detail" id="keyDetail" aria-live="polite">${renderKeyDetail(keymapSelected)}</aside>
+    </div>
+
+    <div class="guide-grid">
+      <section class="guide-card">
+        <span class="guide-index">01</span>
+        <h3>声母各就各位</h3>
+        <p>b p m f 等普通声母直接使用同名字母键。只有 zh、ch、sh 被收进三个特殊键，避免三键输入。</p>
+        <div class="special-initials">
+          <span class="special-initial"><b>V</b>zh</span>
+          <span class="special-initial"><b>I</b>ch</span>
+          <span class="special-initial"><b>U</b>sh</span>
+        </div>
+      </section>
+      <section class="guide-card">
+        <span class="guide-index">02</span>
+        <h3>韵母一键收束</h3>
+        <p>复韵母整体映射到单键，例如 iang / uang 同在 L，ong / iong 同在 S。记住键位，而不是记住拼写。</p>
+        <div class="special-initials">
+          <span class="special-initial"><b>L</b>iang · uang</span>
+          <span class="special-initial"><b>S</b>ong · iong</span>
+        </div>
+      </section>
+      <section class="guide-card">
+        <span class="guide-index">03</span>
+        <h3>零声母补两键</h3>
+        <p>没有声母的音节，用首字母作第一键，再按韵母键。单韵母重复一次，两字母音节保持原拼写。</p>
+        <div class="zero-list">
+          ${ZERO_INITIALS.map((item) => `<span class="zero-item"><b>${item.pinyin}</b> ${item.code}</span>`).join('')}
+        </div>
+      </section>
+    </div>
+
+    <section class="stats-card stats-card-full" aria-labelledby="finalsTitle">
+      <div class="stats-card-head">
+        <div>
+          <h2 id="finalsTitle">韵母总表</h2>
+          <p>字母键 → 韵母。ü 在键盘上写作 v，实际输入仍按对应字母键。</p>
+        </div>
+        <span class="mono-label">${finalEntries.length} FINALS</span>
+      </div>
+      <div class="finals-table is-wide">
+        ${finalEntries.map((entry) => `<div class="final-cell"><b>${formatFinal(entry.final)}</b><span>${entry.letter}</span></div>`).join('')}
+      </div>
+    </section>
+  `;
+}
+
+/* =========================================================
+   Stats view
+   ========================================================= */
+
+function renderChart() {
+  const records = state.sessions.slice(0, 14).reverse();
+  if (records.length < 2) {
+    return `<div class="chart-empty">完成两组练习后，这里会出现速度曲线。<br />每一次完整练完 50 字，都会记下一组数据。</div>`;
+  }
+
+  const width = 640;
+  const height = 190;
+  const pad = { top: 14, right: 12, bottom: 26, left: 31 };
+  const maxCpm = Math.max(20, ...records.map((record) => Number(record.cpm) || 0));
+  const yMax = Math.ceil(maxCpm / 10) * 10;
+  const innerW = width - pad.left - pad.right;
+  const innerH = height - pad.top - pad.bottom;
+  const points = records.map((record, index) => {
+    const x = pad.left + (records.length === 1 ? innerW / 2 : (index / (records.length - 1)) * innerW);
+    const y = pad.top + innerH - ((Number(record.cpm) || 0) / yMax) * innerH;
+    return { x, y, record };
+  });
+  const line = points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' ');
+  const area = `${line} L${points[points.length - 1].x.toFixed(1)},${pad.top + innerH} L${points[0].x.toFixed(1)},${pad.top + innerH} Z`;
+  const yTicks = [0, 0.5, 1].map((ratio) => ({
+    y: pad.top + innerH - ratio * innerH,
+    value: Math.round(yMax * ratio),
+  }));
+
+  return `
+    <div class="chart-wrap">
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="最近练习速度曲线">
+        <defs>
+          <linearGradient id="chartGradient" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.18" />
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
+          </linearGradient>
+        </defs>
+        ${yTicks.map((tick) => `
+          <line class="chart-grid" x1="${pad.left}" y1="${tick.y}" x2="${width - pad.right}" y2="${tick.y}" />
+          <text class="chart-label" x="${pad.left - 7}" y="${tick.y + 3}" text-anchor="end">${tick.value}</text>
+        `).join('')}
+        <path class="chart-area" d="${area}" />
+        <path class="chart-line" d="${line}" />
+        ${points.map((point) => `
+          <circle class="chart-dot" cx="${point.x}" cy="${point.y}" r="3">
+            <title>${formatDate(point.record.ts)} · ${formatCpm(point.record.cpm)} 字/分 · ${formatPct(point.record.accuracy)}%</title>
+          </circle>
+        `).join('')}
+        <text class="chart-label" x="${pad.left}" y="${height - 6}" text-anchor="start">${formatShortDate(records[0].ts)}</text>
+        <text class="chart-label" x="${width - pad.right}" y="${height - 6}" text-anchor="end">${formatShortDate(records[records.length - 1].ts)}</text>
+      </svg>
+    </div>
+  `;
+}
+
+function renderWeakChars() {
+  const rows = allCharStats()
+    .filter((row) => row.errors > 0)
+    .sort((a, b) => {
+      if (b.errors !== a.errors) return b.errors - a.errors;
+      const rateA = a.errors / Math.max(a.seen * 2, 1);
+      const rateB = b.errors / Math.max(b.seen * 2, 1);
+      if (rateB !== rateA) return rateB - rateA;
+      return (a.meta?.rank || 9999) - (b.meta?.rank || 9999);
+    })
+    .slice(0, 8);
+
+  if (!rows.length) {
+    return `<div class="empty-mini">还没有明显薄弱的字。<br />完成练习后，错得最多的字会出现在这里。</div>`;
+  }
+
+  return `<div class="weak-list">${rows.map((row) => `
+    <div class="weak-row">
+      <span class="weak-char">${row.char}</span>
+      <span class="weak-copy">
+        <b>${row.char} · ${row.meta?.pinyin || ''}</b>
+        <small>${row.errors} 次错键 / 出现 ${row.seen} 次</small>
+      </span>
+      <span class="weak-count">${row.errors}</span>
+    </div>
+  `).join('')}</div>`;
+}
+
+function renderKeyErrors() {
+  const entries = Object.entries(state.keyErrors)
+    .map(([key, count]) => [key, Number(count) || 0])
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6);
+  if (!entries.length) {
+    return `<div class="empty-mini">还没有错键记录。<br />练习中按错的键会在这里汇总。</div>`;
+  }
+  const max = Math.max(...entries.map(([, count]) => count), 1);
+  return `<div class="key-error-list">${entries.map(([key, count]) => `
+    <div class="key-error-row">
+      <kbd>${key}</kbd>
+      <div class="key-error-track"><i style="width:${(count / max) * 100}%"></i></div>
+      <b>${count}</b>
+    </div>
+  `).join('')}</div>`;
+}
+
+function renderLevelProgress() {
+  return `<div class="level-progress">${LEVELS.map((level) => {
+    const stat = state.levels[String(level.id)];
+    const done = Boolean(stat?.completed);
+    const locked = level.id > state.unlockedLevel;
+    let percent = done ? 100 : 0;
+    let label = locked ? '未解锁' : done ? '完成' : '0%';
+    if (!done && !locked && session?.levelId === level.id && !session.finished) {
+      percent = (session.index / SESSION_SIZE) * 100;
+      label = `${Math.round(percent)}%`;
+    } else if (!done && !locked) {
+      label = '待练';
+    }
+    return `
+      <div class="level-progress-row ${done ? 'is-done' : ''}">
+        <span class="level-progress-name"><b>${pad2(level.id)}</b>${level.title}</span>
+        <span class="level-progress-track"><i style="width:${percent}%"></i></span>
+        <span class="level-progress-value">${label}</span>
+      </div>
+    `;
+  }).join('')}</div>`;
+}
+
+function renderSessionTable() {
+  const records = state.sessions.slice(0, 8);
+  if (!records.length) {
+    return `<div class="empty-mini">还没有练习记录。<br />完成第一阶后，成绩会出现在这里。</div>`;
+  }
+  return `
+    <table class="sessions-table">
+      <thead>
+        <tr><th>时间</th><th>阶</th><th>速度</th><th>准确率</th><th>错键</th></tr>
+      </thead>
+      <tbody>
+        ${records.map((record) => {
+          const isCustomRecord = record.mode === 'custom';
+          const level = isCustomRecord ? null : getLevel(record.levelId);
+          const scopeLabel = isCustomRecord
+            ? `自定 ${pad3(record.rangeStart)}–${pad3(record.rangeEnd)}`
+            : `${pad2(record.levelId)} ${level.title}`;
+          return `
+            <tr>
+              <td><span class="session-level"><i></i>${formatDate(record.ts)}</span></td>
+              <td>${scopeLabel}</td>
+              <td>${formatCpm(record.cpm)}</td>
+              <td>${formatPct(record.accuracy)}%</td>
+              <td>${record.errors}</td>
+            </tr>
+          `;
+        }).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderStatsView() {
+  const totalChars = state.sessions.reduce((total, record) => total + (Number(record.chars) || 0), 0);
+  const best = bestCpm();
+  const average = averageAccuracy();
+  const streak = practiceStreak();
+  const sessions = state.sessions.length;
+
+  return `
+    ${renderPageHead({
+      eyebrow: '练 习 档 案 · PROGRESS',
+      title: '学习数据',
+      levelTitle: '',
+      description: '速度、准确率和薄弱字都只保存在当前浏览器。建议先把准确率稳定在 95% 以上，再追求更快的字/分。',
+      routeIcon: 'stats',
+      routeStrong: `${completedLevelCount()} / ${MAX_LEVEL} 阶`,
+      routeSmall: `${sessions} 组练习 · 本地数据`,
+    })}
+
+    <div class="stats-top">
+      <section class="stat-card">
+        <span>累计练习</span>
+        <strong>${totalChars}<small>字</small></strong>
+        <p>共 ${sessions} 组完整练习</p>
+      </section>
+      <section class="stat-card">
+        <span>最佳速度</span>
+        <strong>${best ? formatCpm(best) : '—'}<small>字/分</small></strong>
+        <p>${best ? '来自历史最佳一组' : '完成一组后出现'}</p>
+      </section>
+      <section class="stat-card">
+        <span>平均准确率</span>
+        <strong>${sessions ? formatPct(average) : '—'}<small>%</small></strong>
+        <p>按所有击键加权</p>
+      </section>
+      <section class="stat-card">
+        <span>连续练习</span>
+        <strong>${streak}<small>天</small></strong>
+        <p>${todayChars()} 字 · 今日</p>
+      </section>
+    </div>
+
+    <div class="stats-grid">
+      <section class="stats-card">
+        <div class="stats-card-head">
+          <div><h2>速度趋势</h2><p>最近 ${Math.min(14, sessions)} 组练习 · 字 / 分</p></div>
+          <span class="mono-label">CPM</span>
+        </div>
+        ${renderChart()}
+      </section>
+      <section class="stats-card">
+        <div class="stats-card-head">
+          <div><h2>需要巩固</h2><p>错键次数最多的字</p></div>
+          <span class="mono-label">WEAK CHARS</span>
+        </div>
+        ${renderWeakChars()}
+      </section>
+    </div>
+
+    <div class="stats-grid">
+      <section class="stats-card">
+        <div class="stats-card-head">
+          <div><h2>十阶路线</h2><p>每阶 50 字，按字频递进</p></div>
+          <span class="mono-label">${completedLevelCount()} / ${MAX_LEVEL}</span>
+        </div>
+        ${renderLevelProgress()}
+      </section>
+      <section class="stats-card">
+        <div class="stats-card-head">
+          <div><h2>错键分布</h2><p>最需要回看的键</p></div>
+          <span class="mono-label">KEY ERRORS</span>
+        </div>
+        ${renderKeyErrors()}
+      </section>
+    </div>
+
+    <section class="stats-card stats-card-full">
+      <div class="stats-card-head">
+        <div><h2>最近练习</h2><p>最近 ${Math.min(8, sessions)} 组</p></div>
+        <span class="mono-label">HISTORY</span>
+      </div>
+      ${renderSessionTable()}
+    </section>
+
+    <div class="stats-footer">
+      <p>字频数据：<a class="source-link" href="${SOURCE.url}" target="_blank" rel="noreferrer">${SOURCE.name}</a> · 双拼键位依据小鹤双拼方案。练习记录只保存在此浏览器。</p>
+      <button class="text-button" type="button" data-action="reset">清除全部进度</button>
+    </div>
+  `;
+}
+
+/* =========================================================
+   Master render
+   ========================================================= */
+
+function render() {
+  const mainContent = view === 'practice'
+    ? session.finished ? renderFinishView() : renderPracticeView()
+    : view === 'keymap'
+      ? renderKeymapView()
+      : renderStatsView();
+
+  app.innerHTML = `
+    <div class="app-shell">
+      ${renderSidebar()}
+      <div class="main-shell">
+        ${renderTopbar()}
+        <main class="main-content">${mainContent}</main>
+        <footer class="site-footer">
+          <span>鹤字 · 小鹤双拼字频练习</span>
+          <span>字频：Jun Da 现代汉语语料库 · 键位：小鹤双拼</span>
+          <span>数据仅保存在本机</span>
+        </footer>
+      </div>
+    </div>
+  `;
+
+  applyTheme();
+  if (view === 'practice' && !session.finished) {
+    resumeSession();
+    syncPractice();
+  }
+}
+
+/* =========================================================
+   Navigation & actions
+   ========================================================= */
+
+function setView(nextView) {
+  if (!['practice', 'keymap', 'stats'].includes(nextView)) return;
+  if (view === nextView) return;
+  if (view === 'practice') pauseSession();
+  view = nextView;
+  syncViewHash();
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function selectKeymapKey(letter) {
+  if (!/^[A-Z]$/.test(letter) || !KEY_MAP[letter]) return;
+  keymapSelected = letter;
+  $$('.keymap-key').forEach((button) => {
+    const isSelected = button.dataset.key === letter;
+    button.classList.toggle('is-selected', isSelected);
+    button.setAttribute('aria-pressed', String(isSelected));
+  });
+  const detail = $('#keyDetail');
+  if (detail) detail.innerHTML = renderKeyDetail(letter);
+}
+
+function handleAppClick(event) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+
+  const navButton = target.closest('[data-nav]');
+  if (navButton) {
+    setView(navButton.dataset.nav);
+    return;
+  }
+
+  const levelButton = target.closest('[data-level]');
+  if (levelButton) {
+    const id = Number(levelButton.dataset.level);
+    if (id > state.unlockedLevel) {
+      showToast(`先完成第 ${pad2(state.unlockedLevel)} 阶，才能解锁第 ${pad2(id)} 阶。`, 'accent');
+      return;
+    }
+    if (id === session?.levelId && !session.finished) {
+      if (view !== 'practice') setView('practice');
+      else showToast('这一阶正在进行中。');
+      return;
+    }
+    startLevel(id);
+    return;
+  }
+
+  const actionButton = target.closest('[data-action]');
+  if (actionButton) {
+    const action = actionButton.dataset.action;
+    if (action === 'brand') {
+      setView('practice');
+    } else if (action === 'theme') {
+      toggleTheme();
+    } else if (action === 'settings') {
+      openSettings();
+    } else if (action === 'restart') {
+      restartSession();
+    } else if (action === 'skip') {
+      skipChar();
+    } else if (action === 'sound') {
+      toggleSound();
+    } else if (action === 'hints') {
+      toggleHints();
+    } else if (action === 'range') {
+      openRangeDialog();
+    } else if (action === 'next-level') {
+      startLevel(Number(actionButton.dataset.level));
+    } else if (action === 'next-custom') {
+      if (session?.mode === 'custom') {
+        startCustomSession(session.customRange, session.nextCustomOffset ?? state.customOffset);
+      }
+    } else if (action === 'restart-custom') {
+      if (session?.mode === 'custom') startCustomSession(session.customRange, 0);
+    } else if (action === 'replay') {
+      if (session?.mode === 'custom') startCustomSession(session.customRange, session.customOffset);
+      else startLevel(session?.levelId || levelId);
+    } else if (action === 'view-stats') {
+      setView('stats');
+    } else if (action === 'reset') {
+      openResetDialog();
+    }
+    return;
+  }
+
+  const keyButton = target.closest('[data-key]');
+  if (keyButton) {
+    const letter = keyButton.dataset.key;
+    if (keyButton.dataset.keyboard === 'practice') inputKey(letter);
+    else if (keyButton.dataset.keyboard === 'keymap') selectKeymapKey(letter);
+  }
+}
+
+function handleKeydown(event) {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (document.querySelector('dialog[open]')) return;
+  if (view !== 'practice' || !session) return;
+
+  if (session.finished) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (session.mode === 'custom') {
+        const nextOffset = session.rangeCompleted ? 0 : (session.nextCustomOffset ?? state.customOffset);
+        startCustomSession(session.customRange, nextOffset);
+        return;
+      }
+      const next = session.levelId < MAX_LEVEL ? getLevel(session.levelId + 1) : null;
+      if (next && next.id <= state.unlockedLevel) startLevel(next.id);
+      else startLevel(session.levelId);
+    }
+    return;
+  }
+
+  const target = event.target;
+  if (target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable)) return;
+
+  const letter = keyFromEvent(event);
+  if (!letter) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  inputKey(letter);
+}
+
+function initDialogs() {
+  document.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const closeButton = target.closest('[data-close-dialog]');
+    if (closeButton) {
+      const dialog = document.getElementById(closeButton.dataset.closeDialog);
+      if (dialog?.open) dialog.close();
+    }
+  });
+
+  [settingsDialog, resetDialog, rangeDialog].forEach((dialog) => {
+    if (!dialog) return;
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+    dialog.addEventListener('close', () => {
+      if (view === 'practice' && session && !session.finished && !document.querySelector('dialog[open]')) {
+        resumeSession();
+        syncPractice();
+        scheduleSave();
+      }
+    });
+  });
+
+  const hintSwitch = $('#hintSwitch');
+  const soundSwitch = $('#soundSwitch');
+  const themeSwitch = $('#themeSwitch');
+  if (hintSwitch) {
+    hintSwitch.addEventListener('click', () => {
+      state.settings.hints = !state.settings.hints;
+      saveState();
+      syncSettingsUI();
+      render();
+    });
+  }
+  if (soundSwitch) {
+    soundSwitch.addEventListener('click', () => {
+      state.settings.sound = !state.settings.sound;
+      saveState();
+      syncSettingsUI();
+      if (state.settings.sound) {
+        ensureAudio();
+        playSound('click');
+      }
+      render();
+    });
+  }
+  if (themeSwitch) {
+    themeSwitch.addEventListener('click', toggleTheme);
+  }
+  if ($('#resetFromSettings')) {
+    $('#resetFromSettings').addEventListener('click', openResetDialog);
+  }
+  if ($('#confirmReset')) {
+    $('#confirmReset').addEventListener('click', resetProgress);
+  }
+}
+
+/* =========================================================
+   Timer / lifecycle
+   ========================================================= */
+
+function updateLiveTiming() {
+  if (!session || view !== 'practice' || session.finished || session.runningSince === null) return;
+  const { elapsed, cpm } = liveStats();
+  const timer = $('#timer');
+  const cpmEl = $('#liveCpm');
+  if (timer) timer.textContent = formatDuration(elapsed);
+  if (cpmEl) cpmEl.textContent = String(formatLiveCpm(cpm));
+
+  const now = performance.now();
+  if (now - lastAutoSaveAt > 1800) {
+    lastAutoSaveAt = now;
+    saveState();
+  }
+}
+
+window.setInterval(updateLiveTiming, 220);
+
+document.addEventListener('visibilitychange', () => {
+  if (view !== 'practice' || !session || session.finished) return;
+  if (document.hidden) {
+    pauseSession();
+    saveState();
+  } else {
+    resumeSession();
+    syncPractice();
+    scheduleSave();
+  }
+});
+
+window.addEventListener('pagehide', () => saveState());
+window.addEventListener('beforeunload', () => saveState());
+
+window.addEventListener('hashchange', () => {
+  const hash = window.location.hash.replace(/^#/, '') || 'practice';
+  if (['practice', 'keymap', 'stats'].includes(hash) && hash !== view) setView(hash);
+});
+
+window.addEventListener('compositionstart', () => {
+  if (view !== 'practice' || compositionWarned) return;
+  compositionWarned = true;
+  showToast('检测到输入法组合。练习时建议切换到英文输入状态，直接敲字母键。', 'accent');
+});
+
+window.addEventListener('keydown', handleKeydown);
+app.addEventListener('click', handleAppClick);
+initDialogs();
+initRangeDialog();
+applyTheme();
+syncViewHash();
+render();
+saveState();
+
+if (restoredNotice) {
+  let restoredLabel;
+  if (session.mode === 'custom') {
+    restoredLabel = `自定义 ${pad3(session.customRange.start)}–${pad3(session.customRange.end)}`;
+  } else {
+    const restoredLevel = getLevel(session.levelId);
+    restoredLabel = `第 ${pad2(restoredLevel.id)} 阶`;
+  }
+  window.setTimeout(() => {
+    showToast(
+      `已恢复上次进度 · ${restoredLabel} · 第 ${session.index + 1} / ${session.chars.length} 字`,
+      'accent',
+    );
+  }, 420);
+}
