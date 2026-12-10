@@ -17,6 +17,10 @@ import { EXTRA_CHARACTERS } from './data-extended.js';
 const STORAGE_KEY = 'hezi-xiaohe-practice-v1';
 const SESSION_SIZE = 50;
 const MAX_LEVEL = LEVELS.length;
+const TEXT_PAGE_SIZE = SESSION_SIZE;
+const TEXT_SOFT_LIMIT = 2000;
+const TEXT_HARD_LIMIT = 5000;
+const TEXT_FILE_MAX_BYTES = 1024 * 1024;
 const ALL_CHARACTERS = [
   ...CHARACTERS,
   ...EXTRA_CHARACTERS.map(([char, pinyin, code, cum], index) => ({
@@ -187,6 +191,8 @@ const ICON_PATHS = {
     '<path d="M4 7h7M15 7h5M4 17h4M12 17h8"/><circle cx="13" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   search:
     '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+  fileText:
+    '<path d="M6 2.5h8l4 4V21H6z"/><path d="M14 2.5v5h5M9 12h6M9 16h6"/>',
 };
 
 function icon(name, className = '') {
@@ -212,6 +218,7 @@ function defaultState() {
     mode: 'level',
     customRange: null,
     customOffset: 0,
+    customText: null,
     settings: {
       hints: true,
       sound: false,
@@ -243,7 +250,9 @@ function loadState() {
     merged.activeLevel = clamp(Number(merged.activeLevel) || 1, 1, merged.unlockedLevel);
     if (!['practice', 'keymap', 'stats'].includes(merged.view)) merged.view = 'practice';
     if (!merged.resume || typeof merged.resume !== 'object') merged.resume = null;
-    merged.mode = merged.mode === 'custom' ? 'custom' : 'level';
+    merged.mode = ['level', 'custom', 'text'].includes(merged.mode) ? merged.mode : 'level';
+    merged.customText = sanitizeCustomText(merged.customText);
+    if (merged.mode === 'text' && !merged.customText) merged.mode = 'level';
     const savedRange = normalizeRange(merged.customRange);
     merged.customRange = savedRange;
     merged.customOffset = Math.max(0, Math.round(Number(merged.customOffset) || 0));
@@ -266,7 +275,10 @@ function loadState() {
 function saveState() {
   state.view = ['practice', 'keymap', 'stats'].includes(view) ? view : 'practice';
   if (session) {
-    if (session.mode === 'custom') {
+    if (session.mode === 'text') {
+      state.mode = 'text';
+      if (!session.finished && state.customText) state.customText.pageIndex = session.textPageIndex;
+    } else if (session.mode === 'custom') {
       state.mode = 'custom';
       if (session.customRange) state.customRange = { ...session.customRange };
       if (!session.finished) state.customOffset = session.customOffset;
@@ -311,12 +323,26 @@ let restoredSession = restoreSession(state.resume);
 let fallbackLevelId = clamp(Number(state.activeLevel) || 1, 1, state.unlockedLevel);
 const initialRange = restoredSession?.customRange || normalizeRange(state.customRange);
 const initialOffset = restoredSession?.customOffset ?? state.customOffset;
-const initialMode = restoredSession?.mode || (state.mode === 'custom' && initialRange ? 'custom' : 'level');
+const initialMode = restoredSession?.mode || (state.mode === 'text' && state.customText
+  ? 'text'
+  : state.mode === 'custom' && initialRange
+    ? 'custom'
+    : 'level');
 let levelId = restoredSession?.mode === 'level' ? restoredSession.levelId : fallbackLevelId;
-let session = restoredSession || (initialMode === 'custom' && initialRange
-  ? createCustomSession(initialRange, initialOffset)
-  : createSession(levelId));
-if (session.mode === 'custom') {
+let session = restoredSession;
+if (!session && initialMode === 'text' && state.customText) {
+  session = createTextSession(state.customText.pageIndex);
+}
+if (!session && initialMode === 'custom' && initialRange) {
+  session = createCustomSession(initialRange, initialOffset);
+}
+if (!session) {
+  session = createSession(levelId);
+}
+if (session.mode === 'text') {
+  state.mode = 'text';
+  if (state.customText) state.customText.pageIndex = session.textPageIndex;
+} else if (session.mode === 'custom') {
   state.mode = 'custom';
   state.customRange = { ...session.customRange };
   state.customOffset = session.customOffset;
@@ -331,6 +357,8 @@ let sessionSaveTimer = null;
 let lastAutoSaveAt = 0;
 let audioContext = null;
 let compositionWarned = false;
+let textDraftSourceName = '';
+let textValidateTimer = null;
 const restoredNotice = Boolean(restoredSession && (restoredSession.index > 0 || restoredSession.started));
 
 const app = $('#app');
@@ -338,6 +366,7 @@ const toast = $('#toast');
 const settingsDialog = $('#settingsDialog');
 const resetDialog = $('#resetDialog');
 const rangeDialog = $('#rangeDialog');
+const textDialog = $('#textDialog');
 
 /* =========================================================
    Session model
@@ -355,7 +384,7 @@ function normalizeRange(range) {
 
 function buildSession(chars, meta = {}) {
   return {
-    mode: meta.mode === 'custom' ? 'custom' : 'level',
+    mode: ['custom', 'text'].includes(meta.mode) ? meta.mode : 'level',
     levelId: meta.levelId ?? null,
     customRange: meta.customRange ? { ...meta.customRange } : null,
     customOffset: Number(meta.customOffset) || 0,
@@ -380,6 +409,13 @@ function buildSession(chars, meta = {}) {
     nextLevelId: null,
     nextCustomOffset: null,
     rangeCompleted: false,
+    textPageIndex: 0,
+    textPageCount: 1,
+    textTokens: [],
+    textSourceName: '',
+    textTotalTargets: 0,
+    nextTextPage: null,
+    textComplete: false,
     isBestCpm: false,
     isBestAccuracy: false,
   };
@@ -419,9 +455,15 @@ function sanitizeCountMap(value) {
 function restoreSession(saved) {
   if (!saved || typeof saved !== 'object') return null;
 
-  const mode = saved.mode === 'custom' ? 'custom' : 'level';
+  const mode = ['custom', 'text'].includes(saved.mode) ? saved.mode : 'level';
   let restored;
-  if (mode === 'custom') {
+  if (mode === 'text') {
+    if (!state.customText?.text) return null;
+    const pageIndex = Math.round(Number(saved.textPageIndex ?? state.customText.pageIndex) || 0);
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return null;
+    restored = createTextSession(pageIndex);
+    if (!restored) return null;
+  } else if (mode === 'custom') {
     const range = normalizeRange(saved.customRange);
     if (!range) return null;
     const span = range.end - range.start + 1;
@@ -472,6 +514,7 @@ function serializeSession() {
     levelId: session.levelId,
     customRange: session.customRange ? { ...session.customRange } : null,
     customOffset: session.customOffset,
+    textPageIndex: session.textPageIndex,
     index: session.index,
     keyIndex: session.keyIndex,
     activeCode: session.activeCode,
@@ -586,6 +629,78 @@ function startCustomSession(range, offset = 0) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+function startTextPractice({ text, sourceName = '粘贴文本', hints = true, zen = false, pageIndex = 0 }) {
+  const cleaned = cleanText(text);
+  if (!cleaned) {
+    showToast('请先粘贴文本或上传 .txt 文件。', 'accent');
+    return;
+  }
+  const data = buildTextData(cleaned);
+  if (!data.targetCount) {
+    showToast('文本中没有找到可练习的汉字。', 'accent');
+    return;
+  }
+  if (data.targetCount > TEXT_HARD_LIMIT) {
+    showToast(`可练习汉字 ${data.targetCount} 个，超过 ${TEXT_HARD_LIMIT} 字上限，请分批粘贴或分文件上传。`, 'accent');
+    return;
+  }
+  pauseSession();
+  state.customText = {
+    text: cleaned,
+    sourceName: String(sourceName || '粘贴文本').slice(0, 120),
+    pageIndex: clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1),
+    hints: hints !== false,
+    zen: Boolean(zen),
+  };
+  state.mode = 'text';
+  const nextSession = createTextSession(state.customText.pageIndex);
+  if (!nextSession) {
+    showToast('文本分页失败，请检查内容。', 'accent');
+    return;
+  }
+  session = nextSession;
+  lastRenderIndex = -1;
+  view = 'practice';
+  syncViewHash();
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function startTextPage(pageIndex) {
+  if (!state.customText?.text) return;
+  const data = buildTextData(state.customText.text);
+  if (!data.pages.length) return;
+  const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
+  pauseSession();
+  state.mode = 'text';
+  state.customText.pageIndex = index;
+  const nextSession = createTextSession(index);
+  if (!nextSession) return;
+  session = nextSession;
+  lastRenderIndex = -1;
+  view = 'practice';
+  syncViewHash();
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function toggleTextHints() {
+  if (!session || session.mode !== 'text' || !state.customText) return;
+  state.customText.hints = !state.customText.hints;
+  saveState();
+  render();
+}
+
+function toggleTextZen() {
+  if (!session || session.mode !== 'text' || !state.customText) return;
+  state.customText.zen = !state.customText.zen;
+  saveState();
+  render();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
 function restartSession() {
   pauseSession();
   session = createSession(levelId);
@@ -611,11 +726,125 @@ function currentCode() {
   return session?.activeCode || currentChar()?.code || '';
 }
 
+function hintsOn() {
+  if (session?.mode === 'text') return state.customText?.hints !== false;
+  return Boolean(state.settings.hints);
+}
+
 function displayPinyinFor(char, code) {
   if (!char) return '';
   const altIndex = (char.alts || []).indexOf(code);
   if (altIndex >= 0) return char.altPinyin?.[altIndex] || char.pinyin;
   return char.pinyin;
+}
+
+function isHanChar(char) {
+  return /[\u3400-\u9fff\uf900-\ufaff]/.test(char);
+}
+
+function cleanText(value) {
+  return String(value ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u0000/g, '')
+    .trim();
+}
+
+function buildTextTokens(text) {
+  const tokens = [];
+  let buffer = '';
+  const flush = () => {
+    if (!buffer) return;
+    tokens.push({ type: 'text', text: buffer });
+    buffer = '';
+  };
+  for (const char of Array.from(String(text ?? ''))) {
+    if (!isHanChar(char)) {
+      buffer += char;
+      continue;
+    }
+    flush();
+    const meta = CHAR_BY_CHAR.get(char);
+    if (meta) tokens.push({ type: 'target', char, meta });
+    else tokens.push({ type: 'unsupported', char });
+  }
+  flush();
+  return tokens;
+}
+
+function buildTextPages(text) {
+  const tokens = buildTextTokens(text);
+  const rawPages = [];
+  let current = [];
+  let count = 0;
+
+  for (const token of tokens) {
+    if (token.type === 'target') {
+      if (count >= TEXT_PAGE_SIZE) {
+        rawPages.push(current);
+        current = [];
+        count = 0;
+      }
+      current.push(token);
+      count += 1;
+    } else {
+      current.push(token);
+    }
+  }
+  if (current.some((token) => token.type === 'target')) rawPages.push(current);
+
+  return rawPages.map((pageTokens) => {
+    const targets = pageTokens.filter((token) => token.type === 'target');
+    targets.forEach((token, index) => {
+      token.pageIndex = index;
+    });
+    return {
+      tokens: pageTokens,
+      targets: targets.map((token) => ({ ...token.meta })),
+    };
+  });
+}
+
+function buildTextData(text) {
+  const pages = buildTextPages(text);
+  let targetCount = 0;
+  let unsupportedCount = 0;
+  for (const page of pages) targetCount += page.targets.length;
+  for (const token of buildTextTokens(text)) {
+    if (token.type === 'unsupported') unsupportedCount += 1;
+  }
+  return { pages, targetCount, unsupportedCount, pageCount: pages.length };
+}
+
+function sanitizeCustomText(value) {
+  if (!value || typeof value !== 'object' || typeof value.text !== 'string') return null;
+  const text = cleanText(value.text);
+  if (!text) return null;
+  const data = buildTextData(text);
+  if (!data.pages.length || !data.targetCount) return null;
+  return {
+    text,
+    sourceName: String(value.sourceName || '粘贴文本').slice(0, 120),
+    pageIndex: clamp(Math.round(Number(value.pageIndex)) || 0, 0, Math.max(data.pages.length - 1, 0)),
+    hints: value.hints !== false,
+    zen: Boolean(value.zen),
+  };
+}
+
+function createTextSession(pageIndex = 0) {
+  if (!state.customText?.text) return null;
+  const data = buildTextData(state.customText.text);
+  if (!data.pages.length) return null;
+  const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
+  const page = data.pages[index];
+  if (!page || !page.targets.length) return null;
+
+  const session = buildSession(page.targets.map((item) => ({ ...item })), { mode: 'text' });
+  session.textPageIndex = index;
+  session.textPageCount = data.pages.length;
+  session.textTokens = page.tokens;
+  session.textSourceName = state.customText.sourceName;
+  session.textTotalTargets = data.targetCount;
+  return session;
 }
 
 /* =========================================================
@@ -709,6 +938,25 @@ function skipChar() {
   advanceChar();
 }
 
+function recordCharPracticeStats(chars, errorMap) {
+  for (const char of chars) {
+    if (char.rank <= CHARACTERS.length) {
+      const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
+      const ownerStat = getLevelStat(ownerLevel);
+      const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
+      stat.seen += 1;
+      stat.errors += errorMap[char.char] || 0;
+      ownerStat.charStats[char.char] = stat;
+    } else {
+      if (!state.extraCharStats || typeof state.extraCharStats !== 'object') state.extraCharStats = {};
+      const stat = state.extraCharStats[char.char] || { seen: 0, errors: 0 };
+      stat.seen += 1;
+      stat.errors += errorMap[char.char] || 0;
+      state.extraCharStats[char.char] = stat;
+    }
+  }
+}
+
 function finishSession() {
   if (!session || session.finished) return;
   pauseSession();
@@ -725,9 +973,20 @@ function finishSession() {
   session.startedAtTs = session.startedAtTs || Date.now();
 
   const isCustom = session.mode === 'custom';
+  const isText = session.mode === 'text';
   let recordRange = null;
 
-  if (isCustom) {
+  if (isText) {
+    const nextPage = session.textPageIndex + 1;
+    const textComplete = nextPage >= session.textPageCount;
+    session.textComplete = textComplete;
+    session.nextTextPage = textComplete ? 0 : nextPage;
+    session.isBestCpm = false;
+    session.isBestAccuracy = false;
+    state.mode = 'text';
+    if (state.customText) state.customText.pageIndex = session.nextTextPage;
+    recordCharPracticeStats(session.chars, session.charErrorMap);
+  } else if (isCustom) {
     const range = { ...session.customRange };
     const span = range.end - range.start + 1;
     const nextOffset = session.customOffset + completed;
@@ -742,22 +1001,7 @@ function finishSession() {
     state.customRange = range;
     state.customOffset = session.nextCustomOffset;
 
-    for (const char of session.chars) {
-      if (char.rank <= CHARACTERS.length) {
-        const ownerLevel = Math.max(1, Math.ceil(char.rank / SESSION_SIZE));
-        const ownerStat = getLevelStat(ownerLevel);
-        const stat = ownerStat.charStats[char.char] || { seen: 0, errors: 0 };
-        stat.seen += 1;
-        stat.errors += session.charErrorMap[char.char] || 0;
-        ownerStat.charStats[char.char] = stat;
-      } else {
-        if (!state.extraCharStats || typeof state.extraCharStats !== 'object') state.extraCharStats = {};
-        const stat = state.extraCharStats[char.char] || { seen: 0, errors: 0 };
-        stat.seen += 1;
-        stat.errors += session.charErrorMap[char.char] || 0;
-        state.extraCharStats[char.char] = stat;
-      }
-    }
+    recordCharPracticeStats(session.chars, session.charErrorMap);
 
     recordRange = {
       rangeStart: range.start,
@@ -805,11 +1049,14 @@ function finishSession() {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     ts: Date.now(),
     mode: session.mode,
-    levelId: isCustom ? null : session.levelId,
+    levelId: isCustom || isText ? null : session.levelId,
     rangeStart: recordRange?.rangeStart ?? null,
     rangeEnd: recordRange?.rangeEnd ?? null,
     groupStart: recordRange?.groupStart ?? null,
     groupEnd: recordRange?.groupEnd ?? null,
+    textSourceName: isText ? session.textSourceName : null,
+    textPageIndex: isText ? session.textPageIndex : null,
+    textPageCount: isText ? session.textPageCount : null,
     chars: completed,
     cpm,
     accuracy,
@@ -1067,6 +1314,193 @@ function initRangeDialog() {
   });
 }
 
+function openTextDialog() {
+  pauseSession();
+  saveState();
+  const textInput = $('#textInput');
+  if (textInput) textInput.value = state.customText?.text || '';
+  textDraftSourceName = state.customText?.sourceName || '';
+  const sourceLabel = $('#textSourceName');
+  if (sourceLabel) sourceLabel.textContent = textDraftSourceName || '未选择文件';
+  const hintSwitch = $('#textHintSwitch');
+  const zenSwitch = $('#textZenSwitch');
+  if (hintSwitch) hintSwitch.setAttribute('aria-checked', String(state.customText?.hints ?? state.settings.hints));
+  if (zenSwitch) zenSwitch.setAttribute('aria-checked', String(Boolean(state.customText?.zen)));
+  const fileInput = $('#textFile');
+  if (fileInput) fileInput.value = '';
+  const resumeButton = $('#textResume');
+  if (resumeButton) {
+    resumeButton.hidden = !state.customText;
+    if (state.customText) {
+      const page = (state.customText.pageIndex || 0) + 1;
+      resumeButton.textContent = `继续上次 · 第 ${page} 页`;
+    }
+  }
+  updateTextValidation();
+  if (textDialog && !textDialog.open) textDialog.showModal();
+}
+
+function scheduleTextValidation() {
+  if (textValidateTimer) window.clearTimeout(textValidateTimer);
+  textValidateTimer = window.setTimeout(() => {
+    textValidateTimer = null;
+    updateTextValidation();
+  }, 120);
+}
+
+function updateTextValidation() {
+  const textInput = $('#textInput');
+  const validation = $('#textValidation');
+  const applyButton = $('#textApply');
+  if (!textInput || !validation) return;
+  const text = cleanText(textInput.value);
+  const data = buildTextData(text);
+  let stateClass = 'is-ok';
+  let message = '';
+  let canStart = true;
+
+  if (!text) {
+    stateClass = 'is-neutral';
+    message = '粘贴文本或上传文件后，这里会显示校验结果。';
+    canStart = false;
+  } else if (!data.targetCount) {
+    stateClass = 'is-error';
+    message = '没有找到可练习的汉字。当前字表覆盖前 9901 个汉字。';
+    canStart = false;
+  } else {
+    message = `可练习 <b>${data.targetCount}</b> 汉字 · <b>${data.pageCount}</b> 页 · 每页最多 ${TEXT_PAGE_SIZE} 字`;
+    if (data.unsupportedCount) {
+      message += `<br><span class="text-validation-sub">另有 ${data.unsupportedCount} 个汉字不在前 9901 字表内，会保留显示但自动跳过。</span>`;
+    }
+    if (data.targetCount > TEXT_HARD_LIMIT) {
+      stateClass = 'is-error';
+      message += `<br><span class="text-validation-sub">超过 ${TEXT_HARD_LIMIT} 字上限，请分批粘贴或分文件上传。</span>`;
+      canStart = false;
+    } else if (data.targetCount > TEXT_SOFT_LIMIT) {
+      stateClass = 'is-warn';
+      message += `<br><span class="text-validation-sub">文本较长，将分成 ${data.pageCount} 页。建议每次不超过 ${TEXT_SOFT_LIMIT} 字。</span>`;
+    }
+  }
+
+  validation.className = `text-validation ${stateClass}`;
+  validation.innerHTML = message;
+  if (applyButton) applyButton.disabled = !canStart;
+}
+
+function applyTextDialog() {
+  const textInput = $('#textInput');
+  const text = cleanText(textInput?.value);
+  const data = buildTextData(text);
+  if (!text || !data.targetCount) {
+    updateTextValidation();
+    return;
+  }
+  if (data.targetCount > TEXT_HARD_LIMIT) {
+    updateTextValidation();
+    return;
+  }
+  const hints = $('#textHintSwitch')?.getAttribute('aria-checked') !== 'false';
+  const zen = $('#textZenSwitch')?.getAttribute('aria-checked') === 'true';
+  if (textDialog?.open) textDialog.close();
+  startTextPractice({
+    text,
+    sourceName: textDraftSourceName || '粘贴文本',
+    hints,
+    zen,
+    pageIndex: 0,
+  });
+}
+
+async function handleTextFile(file) {
+  if (!file) return;
+  if (file.size > TEXT_FILE_MAX_BYTES) {
+    showToast('文件超过 1 MB，请拆分后再上传。', 'accent');
+    return;
+  }
+  if (!/\.(txt|md|markdown)$/i.test(file.name) && !/^text\//.test(file.type)) {
+    showToast('请选择 .txt 或 .md 文本文件。', 'accent');
+    return;
+  }
+  try {
+    const buffer = await file.arrayBuffer();
+    let decoded = '';
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch (error) {
+      decoded = new TextDecoder('gb18030').decode(buffer);
+    }
+    decoded = decoded.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const textInput = $('#textInput');
+    if (textInput) textInput.value = decoded;
+    textDraftSourceName = file.name;
+    const sourceLabel = $('#textSourceName');
+    if (sourceLabel) sourceLabel.textContent = file.name;
+    updateTextValidation();
+    showToast(`已读取 ${file.name}`);
+  } catch (error) {
+    showToast('读取文件失败，请尝试另存为 UTF-8 文本后重新上传。', 'accent');
+  }
+}
+
+async function pasteFromClipboard() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (!text) {
+      showToast('剪贴板为空，或浏览器未授权读取。', 'accent');
+      return;
+    }
+    const textInput = $('#textInput');
+    if (textInput) textInput.value = text;
+    textDraftSourceName = '剪贴板文本';
+    const sourceLabel = $('#textSourceName');
+    if (sourceLabel) sourceLabel.textContent = '剪贴板文本';
+    updateTextValidation();
+  } catch (error) {
+    showToast('无法读取剪贴板，请直接粘贴到文本框。', 'accent');
+  }
+}
+
+function initTextDialog() {
+  if (!textDialog) return;
+  const textInput = $('#textInput');
+  const fileInput = $('#textFile');
+  if (textInput) {
+    textInput.addEventListener('input', scheduleTextValidation);
+    textInput.addEventListener('paste', () => {
+      textDraftSourceName = '粘贴文本';
+      const sourceLabel = $('#textSourceName');
+      if (sourceLabel) sourceLabel.textContent = '粘贴文本';
+    });
+  }
+  if ($('#textUploadButton') && fileInput) {
+    $('#textUploadButton').addEventListener('click', () => fileInput.click());
+  }
+  if (fileInput) {
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (file) handleTextFile(file);
+    });
+  }
+  if ($('#textPasteButton')) $('#textPasteButton').addEventListener('click', pasteFromClipboard);
+  if ($('#textApply')) $('#textApply').addEventListener('click', applyTextDialog);
+  if ($('#textResume')) {
+    $('#textResume').addEventListener('click', () => {
+      if (!state.customText) return;
+      const alreadyInText = session?.mode === 'text';
+      if (textDialog?.open) textDialog.close();
+      if (!alreadyInText) startTextPage(state.customText.pageIndex);
+    });
+  }
+  ['#textHintSwitch', '#textZenSwitch'].forEach((selector) => {
+    const button = $(selector);
+    if (!button) return;
+    button.addEventListener('click', () => {
+      const next = button.getAttribute('aria-checked') !== 'true';
+      button.setAttribute('aria-checked', String(next));
+    });
+  });
+}
+
 function toggleHints() {
   state.settings.hints = !state.settings.hints;
   saveState();
@@ -1181,7 +1615,8 @@ function levelStatus(level) {
 function renderSidebar() {
   const completed = completedLevelCount();
   const isCustomActive = session?.mode === 'custom';
-  const activeId = isCustomActive ? null : (session?.levelId || levelId);
+  const isTextActive = session?.mode === 'text';
+  const activeId = isCustomActive || isTextActive ? null : (session?.levelId || levelId);
   const routePercent = (completed / MAX_LEVEL) * 100;
   const activeLevel = activeId ? getLevel(activeId) : null;
   const customInfo = customGroupInfo(session);
@@ -1196,6 +1631,19 @@ function renderSidebar() {
       ? session.rangeCompleted ? '范围完成' : '已保存'
       : '进行中'
     : '设置';
+  const textSource = escapeHTML(state.customText?.sourceName || '');
+  const textLabel = isTextActive
+    ? `${textSource || '当前文本'} · 第 ${session.textPageIndex + 1}/${session.textPageCount} 页`
+    : state.customText
+      ? `${textSource || '上次文本'} · 继续`
+      : '粘贴或上传文本';
+  const textMark = isTextActive
+    ? session?.finished
+      ? '已保存'
+      : '进行中'
+    : state.customText
+      ? '继续'
+      : '设置';
 
   return `
     <aside class="sidebar" aria-label="主导航">
@@ -1231,6 +1679,14 @@ function renderSidebar() {
             <small>${customLabel}</small>
           </span>
           <span class="custom-route-mark">${customMark}</span>
+        </button>
+        <button class="custom-route text-route ${isTextActive ? 'is-active' : ''}" type="button" data-action="text-open" title="自定义文本练习">
+          <span class="custom-route-icon">${icon('fileText')}</span>
+          <span class="custom-route-copy">
+            <strong>自定义文本</strong>
+            <small>${textLabel}</small>
+          </span>
+          <span class="custom-route-mark">${textMark}</span>
         </button>
         <div class="level-list">
           ${LEVELS.map((level) => {
@@ -1272,13 +1728,17 @@ function renderSidebar() {
           <b>${completed} / ${MAX_LEVEL} 阶</b>
         </div>
         <div class="route-track" aria-hidden="true"><i style="width:${routePercent}%"></i></div>
-        <p class="sidebar-note">${isCustomActive && customInfo
-          ? session?.finished && session.rangeCompleted
-            ? `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 范围完成`
-            : `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 第 ${customInfo.groupNumber}/${customInfo.groupCount} 组`
-          : activeLevel
-            ? `当前：第 ${pad2(activeLevel.id)} 阶 · ${activeLevel.title}`
-            : '从最高频的 50 个字开始'}</p>
+        <p class="sidebar-note">${isTextActive && session?.mode === 'text'
+          ? session.textComplete
+            ? `当前：${textSource || '自定义文本'} · 全文完成`
+            : `当前：${textSource || '自定义文本'} · 第 ${session.textPageIndex + 1}/${session.textPageCount} 页`
+          : isCustomActive && customInfo
+            ? session?.finished && session.rangeCompleted
+              ? `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 范围完成`
+              : `当前：自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)} · 第 ${customInfo.groupNumber}/${customInfo.groupCount} 组`
+            : activeLevel
+              ? `当前：第 ${pad2(activeLevel.id)} 阶 · ${activeLevel.title}`
+              : '从最高频的 50 个字开始'}</p>
         <p class="sidebar-note">词频 ${FULL_TOTAL_CHARS} · 十阶 500 · 本地保存</p>
       </div>
     </aside>
@@ -1288,10 +1748,13 @@ function renderSidebar() {
 function renderTopbar() {
   const level = session?.mode === 'level' ? getLevel(session.levelId) : getLevel(levelId);
   const customInfo = customGroupInfo(session);
+  const isText = session?.mode === 'text';
   const pageName = view === 'practice'
-    ? customInfo
-      ? `自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}`
-      : `第 ${pad2(level.id)} 阶`
+    ? isText
+      ? `文本 · 第 ${session.textPageIndex + 1}/${session.textPageCount} 页`
+      : customInfo
+        ? `自定义 ${pad3(customInfo.range.start)}–${pad3(customInfo.range.end)}`
+        : `第 ${pad2(level.id)} 阶`
     : view === 'keymap'
       ? '键位图'
       : '学习数据';
@@ -1337,7 +1800,8 @@ function renderPageHead({ eyebrow, title, levelTitle = '', description, routeIco
 
 function renderMobileLevels() {
   const isCustomActive = session?.mode === 'custom';
-  const activeId = isCustomActive ? null : (session?.levelId || levelId);
+  const isTextActive = session?.mode === 'text';
+  const activeId = isCustomActive || isTextActive ? null : (session?.levelId || levelId);
   const customInfo = customGroupInfo(session);
   const savedRange = normalizeRange(state.customRange);
   const customLabel = customInfo
@@ -1378,6 +1842,15 @@ function renderMobileLevels() {
         >
           <b>自定</b>
           <small>${customLabel}</small>
+        </button>
+        <button
+          class="mobile-level mobile-level-custom ${isTextActive ? 'is-active' : ''}"
+          type="button"
+          data-action="text-open"
+          aria-current="${isTextActive ? 'step' : 'false'}"
+        >
+          <b>文本</b>
+          <small>${state.customText ? '继续' : '上传'}</small>
         </button>
       </div>
     </div>
@@ -1532,6 +2005,7 @@ function renderPracticeView() {
           <button class="action-button" type="button" data-action="restart">${icon('refresh')}重新开始</button>
           <button class="action-button" type="button" data-action="skip">${icon('skip')}跳过此字</button>
           <button class="action-button" type="button" data-action="range">${icon('sliders')}词频范围</button>
+          <button class="action-button" type="button" data-action="text-settings">${icon('fileText')}自定义文本</button>
           <span class="action-spacer"></span>
           <button class="action-button ${state.settings.sound ? 'is-on' : ''}" type="button" data-action="sound">
             ${icon(state.settings.sound ? 'volume' : 'volumeOff')}声音
@@ -1573,10 +2047,41 @@ function renderPracticeView() {
   `;
 }
 
+function renderTextTokens(tokens, currentIndex) {
+  return tokens.map((token) => {
+    if (token.type === 'target') {
+      const classes = ['text-token', 'is-target'];
+      if (token.pageIndex < currentIndex) classes.push('is-done');
+      if (token.pageIndex === currentIndex) classes.push('is-current');
+      return `<span class="${classes.join(' ')}" data-target-index="${token.pageIndex}" title="${formatPinyinDisplay(token.meta.pinyin)} · ${token.meta.code}">${token.char}</span>`;
+    }
+    if (token.type === 'unsupported') {
+      return `<span class="text-token is-unsupported" title="不在前 ${FULL_TOTAL_CHARS} 字表内，自动跳过">${escapeHTML(token.char)}</span>`;
+    }
+    return `<span class="text-token is-punct">${escapeHTML(token.text)}</span>`;
+  }).join('');
+}
+
+function syncTextStream() {
+  if (session?.mode !== 'text') return;
+  const stream = $('#textStream');
+  if (!stream) return;
+  stream.innerHTML = renderTextTokens(session.textTokens || [], session.index);
+  const current = stream.querySelector('.is-current');
+  if (current) {
+    const targetTop = current.offsetTop - stream.clientHeight / 2 + current.clientHeight / 2;
+    stream.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  }
+  if ($('#textPageLabel')) {
+    $('#textPageLabel').textContent = `第 ${session.textPageIndex + 1} / ${session.textPageCount} 页`;
+  }
+}
+
 function syncPractice() {
   if (!session || view !== 'practice' || session.finished) return;
   const char = currentChar();
   if (!char) return;
+  if (session.mode === 'text') syncTextStream();
   const code = currentCode();
   const displayPinyin = displayPinyinFor(char, code);
   const position = session.keyIndex;
@@ -1595,13 +2100,13 @@ function syncPractice() {
   if ($('#charCaption')) $('#charCaption').textContent = `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}`;
   if (focusChar) focusChar.textContent = char.char;
   if ($('#pinyinText')) $('#pinyinText').textContent = formatPinyinDisplay(displayPinyin);
-  if ($('#spellCode')) $('#spellCode').textContent = state.settings.hints ? code : '· ·';
+  if ($('#spellCode')) $('#spellCode').textContent = hintsOn() ? code : '· ·';
   if (progressFill) progressFill.style.width = `${(session.index / session.chars.length) * 100}%`;
   if (timer) timer.textContent = formatDuration(getElapsed());
 
   const multiBadge = $('#multiBadge');
   if (multiBadge) {
-    const hasAlternatives = char.alts?.length && state.settings.hints;
+    const hasAlternatives = char.alts?.length && hintsOn();
     multiBadge.hidden = !hasAlternatives;
     if (hasAlternatives) {
       multiBadge.title = `多音字。也接受：${char.altPinyin.join(' / ')}（${char.alts.join(' / ')}）`;
@@ -1628,14 +2133,14 @@ function syncPractice() {
     const isCurrent = position === slot.index;
     slot.el.classList.toggle('is-filled', isFilled);
     slot.el.classList.toggle('is-current', isCurrent);
-    slot.keyEl.textContent = state.settings.hints ? code[slot.index] : '?';
+    slot.keyEl.textContent = hintsOn() ? code[slot.index] : '?';
   });
 
   if ($('#slotPreviewText')) $('#slotPreviewText').textContent = formatPinyinDisplay(displayPinyin);
 
   const hint = $('#typingHint');
   if (hint) {
-    if (!state.settings.hints) {
+    if (!hintsOn()) {
       hint.innerHTML = '键位提示已关闭 · 凭记忆输入两键';
     } else if (position === 0) {
       hint.innerHTML = `按 <kbd class="hint-key">${code[0]}</kbd> ${initial ? '输入声母' : '输入首键'}`;
@@ -1647,7 +2152,7 @@ function syncPractice() {
   const keys = $$('#practiceKeyboard .keycap');
   keys.forEach((keyEl) => {
     keyEl.classList.remove('is-target', 'is-secondary', 'is-done');
-    if (!state.settings.hints) return;
+    if (!hintsOn()) return;
     const letter = keyEl.dataset.key;
     if (letter === code[position]) {
       keyEl.classList.add('is-target');
@@ -1679,7 +2184,7 @@ function syncPractice() {
 
   const tipLines = $('#tipLines');
   if (tipLines) {
-    if (!state.settings.hints) {
+    if (!hintsOn()) {
       tipLines.innerHTML = '<div class="tip-line"><b>提示已关闭</b><span>凭记忆输入</span></div>';
     } else if (!initial) {
       tipLines.innerHTML = `
@@ -1707,18 +2212,206 @@ function syncPractice() {
 }
 
 /* =========================================================
+   Custom text practice
+   ========================================================= */
+
+function renderTextPracticeView() {
+  const pageNumber = session.textPageIndex + 1;
+  const pageCount = session.textPageCount;
+  const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
+  const prevDisabled = session.textPageIndex <= 0;
+  const nextDisabled = session.textPageIndex >= pageCount - 1;
+  const textHints = state.customText?.hints !== false;
+
+  return `
+    ${renderPageHead({
+      eyebrow: '自 定 义 文 本 · CUSTOM TEXT',
+      title: '文本练习',
+      levelTitle: `第 ${pageNumber} / ${pageCount} 页`,
+      description: '按原文本顺序练习其中的汉字；标点保留显示但不参与输入，字表外的汉字自动跳过。每 50 字自动分为一页。',
+      routeIcon: 'fileText',
+      routeStrong: `${pageNumber} / ${pageCount} 页`,
+      routeSmall: `${sourceName} · 全文 ${session.textTotalTargets} 字`,
+    })}
+
+    ${renderMobileLevels()}
+
+    <div class="practice-layout">
+      <section class="practice-card text-practice-card" id="practiceCard" aria-label="自定义文本练习区">
+        <div class="card-top">
+          <span class="status-pill is-idle" id="statusPill"><i></i><span id="statusText">等待开始</span></span>
+          <div class="card-meta">
+            <span>第 <b id="cardPosition">1</b> / ${session.chars.length} 字</span>
+            <span class="dot">·</span>
+            <span>本页 <b>${pageNumber}</b> / ${pageCount}</span>
+          </div>
+          <div class="card-timer">${icon('clock')}<span id="timer">0:00</span></div>
+        </div>
+        <div class="progress-track" aria-hidden="true"><i id="progressFill"></i></div>
+
+        <div class="text-stream-panel">
+          <div class="text-stream-head">
+            <span>本页文本</span>
+            <span>${sourceName} · 第 ${pageNumber} 页</span>
+          </div>
+          <div class="text-stream" id="textStream" aria-live="off"></div>
+        </div>
+
+        <div class="text-focus-row">
+          <div class="focus-char text-focus-char" id="focusChar" aria-live="polite">的</div>
+          <div class="text-focus-side">
+            <div class="pinyin-row">
+              <span class="pinyin" id="pinyinText">de</span>
+              <span class="pinyin-divider" aria-hidden="true"></span>
+              <span class="spell-code" id="spellCode">DE</span>
+              <span class="multi-badge" id="multiBadge" hidden>多音</span>
+            </div>
+            <div class="key-slots" aria-label="双拼编码">
+              <div class="code-slot is-current" id="slot0">
+                <span id="slot0Label">声母</span>
+                <b id="slot0Key">D</b>
+                <small>INITIAL</small>
+              </div>
+              <span class="key-slot-join">+</span>
+              <div class="code-slot" id="slot1">
+                <span id="slot1Label">韵母</span>
+                <b id="slot1Key">E</b>
+                <small>FINAL</small>
+              </div>
+              <span class="slot-equals">=</span>
+              <div class="slot-preview"><span id="slotPreviewText">de</span><small>拼音</small></div>
+            </div>
+            <div class="typing-hint" id="typingHint">按 <kbd class="hint-key">D</kbd> 开始</div>
+          </div>
+        </div>
+
+        <div class="text-pager">
+          <button class="text-page-button" type="button" data-action="text-page-prev" ${prevDisabled ? 'disabled' : ''}>上一页</button>
+          <span id="textPageLabel">第 ${pageNumber} / ${pageCount} 页</span>
+          <button class="text-page-button" type="button" data-action="text-page-next" ${nextDisabled ? 'disabled' : ''}>下一页</button>
+        </div>
+
+        <div class="keyboard-panel">
+          <div class="keyboard-head">
+            <span>小鹤双拼键盘 · 可点击</span>
+            <span class="keyboard-legend">
+              <span><i class="legend-dot"></i>下一键</span>
+              <span><i class="legend-dot is-soft"></i>本字另一键</span>
+            </span>
+          </div>
+          <div class="keyboard" id="practiceKeyboard">${keyboardHTML('practice')}</div>
+        </div>
+
+        <div class="card-actions">
+          <button class="action-button" type="button" data-action="restart">${icon('refresh')}重新开始</button>
+          <button class="action-button" type="button" data-action="skip">${icon('skip')}跳过此字</button>
+          <button class="action-button" type="button" data-action="text-settings">${icon('fileText')}更换文本</button>
+          <button class="action-button" type="button" data-action="toggle-text-zen">${icon('spark')}Zen</button>
+          <span class="action-spacer"></span>
+          <button class="action-button ${state.settings.sound ? 'is-on' : ''}" type="button" data-action="sound">
+            ${icon(state.settings.sound ? 'volume' : 'volumeOff')}声音
+          </button>
+          <button class="action-button ${textHints ? 'is-on' : ''}" type="button" data-action="hints">
+            ${icon(textHints ? 'eye' : 'eyeOff')}提示
+          </button>
+        </div>
+      </section>
+
+      <aside class="practice-rail" aria-label="文本练习信息">
+        <div class="rail-card">
+          <div class="rail-head"><span>实时</span><span>LIVE</span></div>
+          <div class="live-speed"><strong id="liveCpm">0</strong><span>字 / 分</span></div>
+          <div class="live-split">
+            <div><span>准确率</span><b id="liveAccuracy">100%</b></div>
+            <div><span>错键</span><b id="liveErrors">0</b></div>
+          </div>
+        </div>
+
+        <div class="rail-card">
+          <div class="rail-head"><span>字频坐标</span><span>RANK</span></div>
+          <div class="rank-number"><span id="rankNumber">001</span><small>/ ${FULL_TOTAL_CHARS}</small></div>
+          <div class="rank-track" aria-hidden="true"><i id="rankTrackFill"></i></div>
+          <p id="rankCopy">前 1 个高频字，累计覆盖约 4.09% 的现代汉语文本。</p>
+        </div>
+
+        <div class="rail-card">
+          <div class="rail-head"><span>本字拆解</span><span>KEY</span></div>
+          <div class="tip-lines" id="tipLines"></div>
+          <p class="tip-note" id="multiText" hidden></p>
+        </div>
+
+        <div class="rail-card">
+          <div class="rail-head"><span>文本</span><span>TEXT</span></div>
+          <div class="level-brief">
+            <div><strong>本页</strong><small>第 ${pageNumber} / ${pageCount} 页 · ${session.chars.length} 字</small></div>
+            <span>${session.index}/${session.chars.length}</span>
+          </div>
+          <div class="level-brief">
+            <div><strong>全文</strong><small>${sourceName}</small></div>
+            <span>${session.textTotalTargets} 字</span>
+          </div>
+          <button class="text-button rail-text-action" type="button" data-action="text-settings">${icon('fileText')}更换文本</button>
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
+function renderZenTextPractice() {
+  const pageNumber = session.textPageIndex + 1;
+  const pageCount = session.textPageCount;
+  const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
+  const textHints = state.customText?.hints !== false;
+  return `
+    <div class="zen-shell">
+      <header class="zen-top">
+        <div class="zen-brand">
+          <span class="brand-mark">鹤</span>
+          <span><b>ZEN</b> 文本练习</span>
+        </div>
+        <div class="zen-top-actions">
+          <span class="zen-source">${sourceName} · 第 ${pageNumber} / ${pageCount} 页</span>
+          <button class="zen-button" type="button" data-action="hints">${icon(textHints ? 'eye' : 'eyeOff')}${textHints ? '提示开' : '提示关'}</button>
+          <button class="zen-button" type="button" data-action="toggle-text-zen">退出 Zen</button>
+        </div>
+      </header>
+      <main class="zen-main">
+        <div class="zen-status"><span id="statusText">等待开始</span><span>第 ${pageNumber} / ${pageCount} 页</span></div>
+        <div class="text-stream zen-text-stream" id="textStream"></div>
+        <div class="zen-focus">
+          <div class="focus-char zen-focus-char" id="focusChar">的</div>
+          <div class="zen-code">
+            <div><span id="pinyinText">de</span><span id="spellCode">DE</span></div>
+            <div class="zen-hint" id="typingHint">按 <kbd class="hint-key">D</kbd> 开始</div>
+          </div>
+        </div>
+        <div class="zen-progress-track"><i id="progressFill"></i></div>
+        <div class="zen-stats">
+          <span id="timer">0:00</span>
+          <span><b id="liveCpm">0</b> 字/分</span>
+          <span>准确率 <b id="liveAccuracy">100%</b></span>
+          <span>错键 <b id="liveErrors">0</b></span>
+        </div>
+      </main>
+      <footer class="zen-footer">Esc 退出 Zen · 建议使用物理键盘 · 键盘提示${textHints ? '已开启' : '已关闭'}</footer>
+    </div>
+  `;
+}
+
+/* =========================================================
    Finish view
    ========================================================= */
 
 function renderFinishView() {
+  const isText = session.mode === 'text';
   const isCustom = session.mode === 'custom';
   const customInfo = isCustom ? customGroupInfo(session) : null;
-  const level = isCustom ? null : getLevel(session.levelId);
-  const nextLevel = !isCustom && level.id < MAX_LEVEL ? getLevel(level.id + 1) : null;
+  const level = isText || isCustom ? null : getLevel(session.levelId);
+  const nextLevel = !isText && !isCustom && level.id < MAX_LEVEL ? getLevel(level.id + 1) : null;
   const nextAvailable = nextLevel && nextLevel.id <= state.unlockedLevel;
   const nextLevelChars = nextAvailable ? getLevelChars(nextLevel.id).slice(0, 9) : [];
-  const levelStat = !isCustom ? getLevelStat(session.levelId) : null;
-  const isFinal = !isCustom && session.levelId === MAX_LEVEL;
+  const levelStat = !isText && !isCustom ? getLevelStat(session.levelId) : null;
+  const isFinal = !isText && !isCustom && session.levelId === MAX_LEVEL;
 
   let title;
   let subtitle;
@@ -1732,7 +2425,41 @@ function renderFinishView() {
   let previewChars = [];
   let actions = '';
 
-  if (isCustom) {
+  if (isText) {
+    const pageNumber = session.textPageIndex + 1;
+    const pageCount = session.textPageCount;
+    const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
+    const complete = Boolean(session.textComplete);
+    const nextPageIndex = session.nextTextPage ?? pageNumber;
+    const textData = state.customText?.text ? buildTextData(state.customText.text) : null;
+    const nextPage = !complete && textData?.pages[nextPageIndex] ? textData.pages[nextPageIndex] : null;
+
+    headTitle = '文本练习';
+    headLevelTitle = `第 ${pageNumber} / ${pageCount} 页`;
+    headDescription = `本页 ${session.chars.length} 个汉字已完成。文本按每 50 字一页拆分，标点不参与输入。`;
+    routeStrong = `${pageNumber} / ${pageCount} 页`;
+    routeSmall = `${sourceName} · ${session.textTotalTargets} 字`;
+    finishTopline = `TEXT · PAGE ${pageNumber}/${pageCount} · CLEARED`;
+    title = complete
+      ? '<em>全文</em>完成。'
+      : `第 ${pad2(pageNumber)} 页，<em>完成</em>。`;
+    subtitle = complete
+      ? `「${sourceName}」共 ${session.textTotalTargets} 个可练习汉字，已全部练完。可以重新开始，或换一段文本。`
+      : `下一页是第 ${pageNumber + 1} / ${pageCount} 页，已准备好。也可以先重练本页，或换一段文本。`;
+
+    if (!complete && nextPage) {
+      previewLabel = '下一页预览';
+      previewChars = nextPage.targets.slice(0, 9).map((item) => item);
+    }
+    actions = complete
+      ? `<button class="button primary" type="button" data-action="text-restart">重新练习 ${icon('refresh')}</button>
+         <button class="button ghost" type="button" data-action="text-settings">换一段文本</button>
+         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`
+      : `<button class="button primary" type="button" data-action="text-next">下一页 ${icon('arrow')}</button>
+         <button class="button ghost" type="button" data-action="text-replay">再练本页</button>
+         <button class="text-button" type="button" data-action="text-settings">${icon('fileText')}换一段文本</button>
+         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`;
+  } else if (isCustom) {
     const { range, span, groupNumber, groupCount } = customInfo;
     const startChar = ALL_CHARACTERS[range.start - 1];
     const endChar = ALL_CHARACTERS[range.end - 1];
@@ -1762,12 +2489,14 @@ function renderFinishView() {
         <button class="button primary" type="button" data-action="next-custom">继续下一组 ${icon('arrow')}</button>
         <button class="button ghost" type="button" data-action="replay">再练本组</button>
         <button class="text-button" type="button" data-action="range">${icon('sliders')}调整范围</button>
+        <button class="text-button" type="button" data-action="text-settings">${icon('fileText')}文本练习</button>
         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>
       `;
     } else {
       actions = `
         <button class="button primary" type="button" data-action="restart-custom">再练一轮 ${icon('refresh')}</button>
         <button class="button ghost" type="button" data-action="range">调整范围</button>
+        <button class="text-button" type="button" data-action="text-settings">${icon('fileText')}文本练习</button>
         <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>
       `;
     }
@@ -1793,9 +2522,11 @@ function renderFinishView() {
     actions = nextAvailable
       ? `<button class="button primary" type="button" data-action="next-level" data-level="${nextLevel.id}">进入第 ${pad2(nextLevel.id)} 阶 ${icon('arrow')}</button>
          <button class="button ghost" type="button" data-action="replay">再练一组</button>
+         <button class="text-button" type="button" data-action="text-settings">${icon('fileText')}文本练习</button>
          <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`
       : `<button class="button primary" type="button" data-action="replay">再练一遍 ${icon('refresh')}</button>
          ${isFinal ? '<button class="button ghost" type="button" data-level="1">回到第 1 阶</button>' : ''}
+         <button class="text-button" type="button" data-action="text-settings">${icon('fileText')}文本练习</button>
          <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`;
   }
 
@@ -2372,10 +3103,13 @@ function renderSessionTable() {
       <tbody>
         ${records.map((record) => {
           const isCustomRecord = record.mode === 'custom';
-          const level = isCustomRecord ? null : getLevel(record.levelId);
-          const scopeLabel = isCustomRecord
-            ? `自定 ${pad3(record.rangeStart)}–${pad3(record.rangeEnd)}`
-            : `${pad2(record.levelId)} ${level.title}`;
+          const isTextRecord = record.mode === 'text';
+          const level = isCustomRecord || isTextRecord ? null : getLevel(record.levelId);
+          const scopeLabel = isTextRecord
+            ? `文本 ${pad2((record.textPageIndex ?? 0) + 1)}/${pad2(record.textPageCount || 1)}`
+            : isCustomRecord
+              ? `自定 ${pad3(record.rangeStart)}–${pad3(record.rangeEnd)}`
+              : `${pad2(record.levelId)} ${level.title}`;
           return `
             <tr>
               <td><span class="session-level"><i></i>${formatDate(record.ts)}</span></td>
@@ -2486,8 +3220,23 @@ function renderStatsView() {
    ========================================================= */
 
 function render() {
+  const zen = view === 'practice' && session?.mode === 'text' && state.customText?.zen && !session.finished;
+  document.body.classList.toggle('zen-mode', zen);
+
+  if (zen) {
+    app.innerHTML = renderZenTextPractice();
+    applyTheme();
+    resumeSession();
+    syncPractice();
+    return;
+  }
+
   const mainContent = view === 'practice'
-    ? session.finished ? renderFinishView() : renderPracticeView()
+    ? session.finished
+      ? renderFinishView()
+      : session.mode === 'text'
+        ? renderTextPracticeView()
+        : renderPracticeView()
     : view === 'keymap'
       ? renderKeymapView()
       : renderStatsView();
@@ -2586,15 +3335,40 @@ function handleAppClick(event) {
     } else if (action === 'settings') {
       openSettings();
     } else if (action === 'restart') {
-      restartSession();
+      if (session?.mode === 'text') startTextPage(session.textPageIndex);
+      else restartSession();
     } else if (action === 'skip') {
       skipChar();
     } else if (action === 'sound') {
       toggleSound();
     } else if (action === 'hints') {
-      toggleHints();
+      if (session?.mode === 'text') toggleTextHints();
+      else toggleHints();
     } else if (action === 'range') {
       openRangeDialog();
+    } else if (action === 'text-settings') {
+      openTextDialog();
+    } else if (action === 'text-open') {
+      if (session?.mode === 'text') {
+        if (view !== 'practice') setView('practice');
+        else openTextDialog();
+      } else if (state.customText) {
+        startTextPage(state.customText.pageIndex);
+      } else {
+        openTextDialog();
+      }
+    } else if (action === 'toggle-text-zen') {
+      toggleTextZen();
+    } else if (action === 'text-page-prev') {
+      if (session?.mode === 'text') startTextPage(session.textPageIndex - 1);
+    } else if (action === 'text-page-next') {
+      if (session?.mode === 'text') startTextPage(session.textPageIndex + 1);
+    } else if (action === 'text-next') {
+      if (session?.mode === 'text') startTextPage(session.nextTextPage ?? session.textPageIndex + 1);
+    } else if (action === 'text-replay') {
+      if (session?.mode === 'text') startTextPage(session.textPageIndex);
+    } else if (action === 'text-restart') {
+      if (session?.mode === 'text') startTextPage(0);
     } else if (action === 'next-level') {
       startLevel(Number(actionButton.dataset.level));
     } else if (action === 'next-custom') {
@@ -2604,7 +3378,8 @@ function handleAppClick(event) {
     } else if (action === 'restart-custom') {
       if (session?.mode === 'custom') startCustomSession(session.customRange, 0);
     } else if (action === 'replay') {
-      if (session?.mode === 'custom') startCustomSession(session.customRange, session.customOffset);
+      if (session?.mode === 'text') startTextPage(session.textPageIndex);
+      else if (session?.mode === 'custom') startCustomSession(session.customRange, session.customOffset);
       else startLevel(session?.levelId || levelId);
     } else if (action === 'view-stats') {
       setView('stats');
@@ -2627,9 +3402,19 @@ function handleKeydown(event) {
   if (document.querySelector('dialog[open]')) return;
   if (view !== 'practice' || !session) return;
 
+  if (event.key === 'Escape' && session.mode === 'text' && state.customText?.zen) {
+    event.preventDefault();
+    toggleTextZen();
+    return;
+  }
+
   if (session.finished) {
     if (event.key === 'Enter') {
       event.preventDefault();
+      if (session.mode === 'text') {
+        startTextPage(session.textComplete ? 0 : (session.nextTextPage ?? 0));
+        return;
+      }
       if (session.mode === 'custom') {
         const nextOffset = session.rangeCompleted ? 0 : (session.nextCustomOffset ?? state.customOffset);
         startCustomSession(session.customRange, nextOffset);
@@ -2663,7 +3448,7 @@ function initDialogs() {
     }
   });
 
-  [settingsDialog, resetDialog, rangeDialog].forEach((dialog) => {
+  [settingsDialog, resetDialog, rangeDialog, textDialog].forEach((dialog) => {
     if (!dialog) return;
     dialog.addEventListener('click', (event) => {
       if (event.target === dialog) dialog.close();
@@ -2773,6 +3558,7 @@ app.addEventListener('keydown', (event) => {
 });
 initDialogs();
 initRangeDialog();
+initTextDialog();
 applyTheme();
 syncViewHash();
 render();
@@ -2780,7 +3566,9 @@ saveState();
 
 if (restoredNotice) {
   let restoredLabel;
-  if (session.mode === 'custom') {
+  if (session.mode === 'text') {
+    restoredLabel = `文本 · 第 ${session.textPageIndex + 1}/${session.textPageCount} 页`;
+  } else if (session.mode === 'custom') {
     restoredLabel = `自定义 ${pad3(session.customRange.start)}–${pad3(session.customRange.end)}`;
   } else {
     const restoredLevel = getLevel(session.levelId);

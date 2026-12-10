@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="按字频从高到低练习小鹤双拼。10 阶 500 字核心路线，覆盖 9901 字的搜索拆字与自定义范围，实时键位、速度与准确率统计。" />
+  <meta name="description" content="按字频从高到低练习小鹤双拼。500 字十阶、9901 字搜索拆字、自定义范围与文本练习，支持粘贴/上传、分页、键盘提示和 Zen 模式。" />
   <meta name="theme-color" content="#f3efe5" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="鹤字 · 小鹤双拼字频练习" />
-  <meta property="og:description" content="按字频从高到低练习小鹤双拼。500 字核心路线、9901 字搜索与自定义范围，实时键位提示。" />
+  <meta property="og:description" content="500 字十阶、9901 字搜索拆字、自定义字频范围、粘贴/上传文本练习，支持键盘提示与 Zen 模式。" />
   <meta property="og:image" content="https://kelsonz.github.io/xiaohe-shuangpin/docs/practice.png" />
   <meta property="og:url" content="https://kelsonz.github.io/xiaohe-shuangpin/" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -61,6 +61,56 @@
     <div class="modal-actions">
       <button class="button ghost danger-text" type="button" id="resetFromSettings">清除全部进度</button>
       <button class="button primary" type="button" data-close-dialog="settingsDialog">完成</button>
+    </div>
+  </dialog>
+
+  <dialog id="textDialog" class="modal text-modal" aria-labelledby="textTitle">
+    <div class="modal-head">
+      <div>
+        <span class="eyebrow">CUSTOM TEXT</span>
+        <h2 id="textTitle">自定义文本练习</h2>
+      </div>
+      <button class="icon-button" type="button" data-close-dialog="textDialog" aria-label="关闭自定义文本设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+
+    <p class="text-lead">粘贴一段中文，或上传 UTF-8 / GB18030 编码的 .txt / .md 文件。标点会保留显示但不参与输入。</p>
+
+    <div class="text-source-actions">
+      <input id="textFile" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden />
+      <button class="button ghost small" type="button" id="textUploadButton">上传文件</button>
+      <button class="button ghost small" type="button" id="textPasteButton">从剪贴板粘贴</button>
+      <span class="text-source-name" id="textSourceName">未选择文件</span>
+    </div>
+
+    <textarea id="textInput" class="text-input" rows="8" maxlength="20000" placeholder="在这里粘贴文本，或上传文件……&#10;&#10;例如：北国风光，千里冰封，万里雪飘。"></textarea>
+
+    <div class="text-validation" id="textValidation" aria-live="polite"></div>
+
+    <div class="text-options">
+      <div class="text-option-row">
+        <div>
+          <strong>键盘提示</strong>
+          <p>显示下一键、拼音编码和虚拟键盘高亮。</p>
+        </div>
+        <button class="switch" type="button" id="textHintSwitch" role="switch" aria-checked="true"><span></span></button>
+      </div>
+      <div class="text-option-row">
+        <div>
+          <strong>Zen 模式</strong>
+          <p>只保留文本、当前编码和进度，隐藏导航、侧栏与键盘。</p>
+        </div>
+        <button class="switch" type="button" id="textZenSwitch" role="switch" aria-checked="false"><span></span></button>
+      </div>
+    </div>
+
+    <p class="text-limit-note">每 50 个可练习汉字自动分为一页。建议每次不超过 2000 字；最多 5000 字，超出请分批处理。</p>
+
+    <div class="modal-actions text-modal-actions">
+      <button class="button ghost" type="button" id="textResume" hidden>继续上次</button>
+      <button class="button ghost" type="button" data-close-dialog="textDialog">取消</button>
+      <button class="button primary" type="button" id="textApply">开始练习</button>
     </div>
   </dialog>
 
