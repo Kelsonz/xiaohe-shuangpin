@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="按字频从高到低练习小鹤双拼。500 字十阶、9901 字搜索拆字、自定义范围、古文观止/书库文本练习、可调页长与三档提示、Zen 模式和练习热力图。" />
+  <meta name="description" content="按字频从高到低练习小鹤双拼。500 字十阶、9901 字搜索、自定义范围、古文观止/书库、自然分段与古音校正、Zen 键盘/键位提示和练习热力图。" />
   <meta name="theme-color" content="#f3efe5" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="鹤字 · 小鹤双拼字频练习" />
-  <meta property="og:description" content="500 字十阶、9901 字搜索拆字、自定义字频范围、古文观止与自导入书库、可调页长与三档提示、Zen 模式和练习热力图。" />
+  <meta property="og:description" content="500 字十阶、9901 字搜索、古文观止与自导入书库、自然分段、古音校正、Zen 键盘/键位提示和练习热力图。" />
   <meta property="og:image" content="https://kelsonz.github.io/xiaohe-shuangpin/docs/practice.png" />
   <meta property="og:url" content="https://kelsonz.github.io/xiaohe-shuangpin/" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -75,7 +75,7 @@
       </button>
     </div>
 
-    <p class="text-lead">从书库选择篇目，或直接粘贴中文 / 上传 UTF-8、GB18030 编码的 .txt / .md 文件。标点会保留显示但不参与输入。</p>
+    <p class="text-lead">从书库选择篇目，或直接粘贴中文 / 上传 UTF-8、GB18030 编码的 .txt / .md 文件。默认按自然段分页，并进入 Zen 模式。</p>
 
     <div class="text-library">
       <div class="text-library-head">
@@ -110,9 +110,28 @@
       <span class="text-source-name" id="textSourceName">未选择文件</span>
     </div>
 
+    <div class="text-reading-row">
+      <input id="textReadingFile" type="file" accept=".json,application/json" hidden />
+      <button class="text-help-link" type="button" id="textImportReading">上传读音 JSON</button>
+      <a class="text-help-link" href="examples/readings-template.json" download>读音模板</a>
+      <span class="text-reading-status" id="textReadingStatus"></span>
+    </div>
+
     <textarea id="textInput" class="text-input" rows="8" maxlength="20000" placeholder="在这里粘贴文本，或上传文件……&#10;&#10;例如：北国风光，千里冰封，万里雪飘。"></textarea>
 
     <div class="text-validation" id="textValidation" aria-live="polite"></div>
+
+    <details class="text-readings-editor">
+      <summary>读音校正 JSON <span id="textReadingsCount"></span></summary>
+      <textarea id="textReadingsInput" rows="4" spellcheck="false" placeholder='[{"char":"说","pinyin":"yuè","context":"秦伯说"}]'></textarea>
+      <p>按「字 + 拼音 + 上下文」校正古文异读；修改后可保存到书库。格式与「读音模板」相同。</p>
+    </details>
+
+    <div class="text-proof-actions">
+      <button class="button ghost small" type="button" id="textSaveArticle" hidden>保存文本与读音到书库</button>
+      <button class="text-help-link" type="button" id="textRestoreArticle" hidden>恢复原文</button>
+      <span class="text-proof-status" id="textProofStatus"></span>
+    </div>
 
     <div class="text-options">
       <div class="text-option-row">
@@ -128,8 +147,18 @@
       </div>
       <div class="text-option-row">
         <div>
-          <strong>每页字数</strong>
-          <p>文本按这个数量自动分页，最后一页可以更短。</p>
+          <strong>分段方式</strong>
+          <p>「自然分段」按原文段落组合，不切断完整段落；「按字数」严格每页 N 字。</p>
+        </div>
+        <div class="text-segmented" id="textPageModeGroup" role="radiogroup" aria-label="分段方式">
+          <button type="button" data-text-page-mode="natural">自然分段</button>
+          <button type="button" data-text-page-mode="size">按字数</button>
+        </div>
+      </div>
+      <div class="text-option-row">
+        <div>
+          <strong>每页目标字数</strong>
+          <p>自然分段时作为整段组合的目标；按字数时严格拆分。</p>
         </div>
         <div class="text-segmented" id="textPageSizeGroup" role="radiogroup" aria-label="每页字数">
           <button type="button" data-text-page-size="10">10</button>
@@ -149,13 +178,13 @@
       <div class="text-option-row">
         <div>
           <strong>Zen 模式</strong>
-          <p>只保留文本、当前编码和进度，隐藏导航、侧栏与键盘。</p>
+          <p>只保留文本、当前字、提示与进度，隐藏导航与侧栏；键盘提示等级会显示紧凑键盘。</p>
         </div>
-        <button class="switch" type="button" id="textZenSwitch" role="switch" aria-checked="false"><span></span></button>
+        <button class="switch" type="button" id="textZenSwitch" role="switch" aria-checked="true"><span></span></button>
       </div>
     </div>
 
-    <p class="text-limit-note">默认每页 50 字，可改为 10–100 字。建议每次不超过 2000 字；最多 5000 字，超出请分批处理。</p>
+    <p class="text-limit-note">默认自然分段、每页目标 50 字，并可进入 Zen 模式。建议每次不超过 2000 字；最多 5000 字，超出请分批处理。</p>
 
     <div class="modal-actions text-modal-actions">
       <button class="button ghost" type="button" id="textResume" hidden>继续上次</button>

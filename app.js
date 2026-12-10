@@ -236,6 +236,7 @@ function defaultState() {
     customOffset: 0,
     customText: null,
     books: [],
+    articleOverrides: {},
     settings: {
       hints: true,
       sound: false,
@@ -259,6 +260,7 @@ function loadState() {
       keyErrors: saved.keyErrors && typeof saved.keyErrors === 'object' ? saved.keyErrors : {},
       extraCharStats: saved.extraCharStats && typeof saved.extraCharStats === 'object' ? saved.extraCharStats : {},
       books: Array.isArray(saved.books) ? saved.books.filter((book) => book && typeof book === 'object' && Array.isArray(book.articles)) : [],
+      articleOverrides: saved.articleOverrides && typeof saved.articleOverrides === 'object' ? saved.articleOverrides : {},
       settings: {
         ...fallback.settings,
         ...(saved.settings && typeof saved.settings === 'object' ? saved.settings : {}),
@@ -377,6 +379,7 @@ let audioContext = null;
 let compositionWarned = false;
 let textDraftSourceName = '';
 let textDraftBook = null;
+let textDraftReadings = [];
 let textValidateTimer = null;
 const restoredNotice = Boolean(restoredSession && (restoredSession.index > 0 || restoredSession.started));
 
@@ -411,6 +414,7 @@ function buildSession(chars, meta = {}) {
     index: 0,
     keyIndex: 0,
     activeCode: chars[0]?.code || '',
+    typedKeys: '',
     correctKeys: 0,
     errors: 0,
     skipped: 0,
@@ -504,6 +508,7 @@ function restoreSession(saved) {
   const options = [char.code, ...(char.alts || [])];
   const keyIndex = Number(saved.keyIndex) === 1 ? 1 : 0;
   const activeCode = options.includes(saved.activeCode) ? saved.activeCode : char.code;
+  const typedKeys = typeof saved.typedKeys === 'string' ? saved.typedKeys.slice(0, 2) : '';
   const correctKeys = Math.max(0, Math.round(Number(saved.correctKeys) || 0));
   const errors = Math.max(0, Math.round(Number(saved.errors) || 0));
   const elapsedMs = clamp(Number(saved.elapsedMs) || 0, 0, 12 * 60 * 60 * 1000);
@@ -511,6 +516,7 @@ function restoreSession(saved) {
   restored.index = index;
   restored.keyIndex = keyIndex;
   restored.activeCode = activeCode;
+  restored.typedKeys = typedKeys;
   restored.correctKeys = correctKeys;
   restored.errors = errors;
   restored.skipped = Math.max(0, Math.round(Number(saved.skipped) || 0));
@@ -537,6 +543,7 @@ function serializeSession() {
     index: session.index,
     keyIndex: session.keyIndex,
     activeCode: session.activeCode,
+    typedKeys: session.typedKeys || '',
     correctKeys: session.correctKeys,
     errors: session.errors,
     skipped: session.skipped,
@@ -648,14 +655,22 @@ function startCustomSession(range, offset = 0) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function startTextPractice({ text, sourceName = '粘贴文本', pageSize = TEXT_PAGE_SIZE, pageSummary = false, hintLevel = 'keyboard', zen = false, pageIndex = 0, bookId = null, bookTitle = null, articleId = null, articleTitle = null }) {
+function startTextPractice({ text, sourceName = '粘贴文本', pageSize = TEXT_PAGE_SIZE, pageMode = 'natural', pageSummary = false, hintLevel = 'keyboard', zen = true, pageIndex = 0, bookId = null, bookTitle = null, articleId = null, articleTitle = null, readings = [] }) {
   const cleaned = cleanText(text);
   if (!cleaned) {
     showToast('请先粘贴文本或上传 .txt 文件。', 'accent');
     return;
   }
   const normalizedPageSize = normalizeTextPageSize(pageSize);
-  const data = buildTextData(cleaned, normalizedPageSize);
+  const normalizedPageMode = normalizeTextPageMode(pageMode);
+  let safeReadings = [];
+  try {
+    safeReadings = normalizeReadings(readings, cleaned);
+  } catch (error) {
+    showToast(error.message, 'accent');
+    return;
+  }
+  const data = buildTextData(cleaned, normalizedPageSize, normalizedPageMode, safeReadings);
   if (!data.targetCount) {
     showToast('文本中没有找到可练习的汉字。', 'accent');
     return;
@@ -670,6 +685,8 @@ function startTextPractice({ text, sourceName = '粘贴文本', pageSize = TEXT_
     sourceName: String(sourceName || '粘贴文本').slice(0, 120),
     pageIndex: clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1),
     pageSize: normalizedPageSize,
+    pageMode: normalizedPageMode,
+    readings: safeReadings,
     pageSummary: Boolean(pageSummary),
     hintLevel: ['off', 'keys', 'keyboard'].includes(hintLevel) ? hintLevel : 'keyboard',
     zen: Boolean(zen),
@@ -695,7 +712,7 @@ function startTextPractice({ text, sourceName = '粘贴文本', pageSize = TEXT_
 
 function startTextPage(pageIndex) {
   if (!state.customText?.text) return;
-  const data = buildTextData(state.customText.text, state.customText.pageSize);
+  const data = buildTextData(state.customText.text, state.customText.pageSize, state.customText.pageMode, state.customText.readings);
   if (!data.pages.length) return;
   const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
   pauseSession();
@@ -799,9 +816,104 @@ function normalizeTextPageSize(value) {
   return TEXT_PAGE_SIZES.includes(size) ? size : TEXT_PAGE_SIZE;
 }
 
-function buildTextTokens(text) {
+function normalizeTextPageMode(value) {
+  return value === 'size' ? 'size' : 'natural';
+}
+
+function normalizeReadings(rawReadings, text) {
+  if (rawReadings === undefined || rawReadings === null || rawReadings === '') return [];
+  let entries = rawReadings;
+  if (!Array.isArray(entries)) {
+    if (entries && typeof entries === 'object') {
+      entries = Object.entries(entries).map(([char, pinyin]) => ({ char, pinyin }));
+    } else {
+      throw new Error('readings 必须是数组或「字 → 拼音」对象。');
+    }
+  }
+  if (entries.length > 500) throw new Error('读音校正超过 500 条上限。');
+  const body = String(text ?? '');
+  const charCounts = new Map();
+  for (const char of body) {
+    if (isHanChar(char)) charCounts.set(char, (charCounts.get(char) || 0) + 1);
+  }
+  return entries.map((entry, index) => {
+    if (!entry || typeof entry !== 'object') throw new Error(`第 ${index + 1} 条读音校正不是对象。`);
+    const char = String(entry.char || '').trim();
+    if (Array.from(char).length !== 1 || !isHanChar(char)) throw new Error(`第 ${index + 1} 条读音校正的 char 必须是单个汉字。`);
+    const pinyinValue = String(entry.pinyin || '').trim();
+    const codeValue = String(entry.code || '').trim().toUpperCase();
+    const analysis = pinyinValue ? analyzePinyin(pinyinValue) : null;
+    if (pinyinValue && !analysis) throw new Error(`「${char}」的拼音「${pinyinValue}」无法解析。`);
+    if (!analysis && !/^[A-Z]{2}$/.test(codeValue)) throw new Error(`第 ${index + 1} 条读音校正需要有效的 pinyin 或 code。`);
+    const code = /^[A-Z]{2}$/.test(codeValue) ? codeValue : analysis.code;
+    const pinyin = analysis?.pinyin || normalizePinyinQuery(pinyinValue) || code.toLowerCase();
+    const context = cleanText(entry.context).slice(0, 200);
+    if (context) {
+      if (!context.includes(char)) throw new Error(`「${context}」中不包含要校正的「${char}」。`);
+      if (!body.includes(context)) throw new Error(`正文中找不到读音上下文「${context}」。`);
+    }
+    let occurrence = Math.round(Number(entry.occurrence));
+    if (!Number.isFinite(occurrence) || occurrence < 1) occurrence = null;
+    if (entry.occurrence !== undefined && entry.occurrence !== null && entry.occurrence !== '' && !occurrence) {
+      throw new Error(`第 ${index + 1} 条读音校正的 occurrence 必须是正整数。`);
+    }
+    if (occurrence && !context && occurrence > (charCounts.get(char) || 0)) {
+      throw new Error(`「${char}」在正文中只有 ${charCounts.get(char) || 0} 次，occurrence ${occurrence} 超出范围。`);
+    }
+    return { char, pinyin, code, context: context || null, occurrence };
+  });
+}
+
+function buildReadingsMap(text, readings) {
+  const map = new Map();
+  if (!Array.isArray(readings) || !readings.length) return map;
+  const body = String(text ?? '');
+  const charIndices = new Map();
+  let order = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index];
+    if (!isHanChar(char)) continue;
+    if (!charIndices.has(char)) charIndices.set(char, []);
+    charIndices.get(char).push(order);
+    order += 1;
+  }
+  const rawToOrder = new Map();
+  let running = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    if (isHanChar(body[index])) {
+      rawToOrder.set(index, running);
+      running += 1;
+    }
+  }
+  for (const entry of readings) {
+    const targets = [];
+    if (entry.context) {
+      let start = 0;
+      while (start < body.length) {
+        const found = body.indexOf(entry.context, start);
+        if (found === -1) break;
+        for (let offset = 0; offset < entry.context.length; offset += 1) {
+          if (entry.context[offset] !== entry.char) continue;
+          const orderIndex = rawToOrder.get(found + offset);
+          if (orderIndex !== undefined) targets.push(orderIndex);
+        }
+        start = found + Math.max(entry.context.length, 1);
+      }
+    } else if (entry.occurrence) {
+      const list = charIndices.get(entry.char) || [];
+      if (list[entry.occurrence - 1] !== undefined) targets.push(list[entry.occurrence - 1]);
+    } else {
+      targets.push(...(charIndices.get(entry.char) || []));
+    }
+    for (const index of targets) map.set(index, entry);
+  }
+  return map;
+}
+
+function buildTextTokens(text, readingsMap = new Map(), hanOffset = 0) {
   const tokens = [];
   let buffer = '';
+  let hanIndex = hanOffset;
   const flush = () => {
     if (!buffer) return;
     tokens.push({ type: 'text', text: buffer });
@@ -813,6 +925,25 @@ function buildTextTokens(text) {
       continue;
     }
     flush();
+    const reading = readingsMap.get(hanIndex);
+    hanIndex += 1;
+    if (reading) {
+      const base = CHAR_BY_CHAR.get(char);
+      tokens.push({
+        type: 'target',
+        char,
+        meta: {
+          ...(base || { char, rank: null, cum: 100, supplemental: true }),
+          char,
+          pinyin: reading.pinyin,
+          code: reading.code,
+          alts: [],
+          altPinyin: [],
+          customReading: true,
+        },
+      });
+      continue;
+    }
     const meta = CHAR_BY_CHAR.get(char);
     if (meta) tokens.push({ type: 'target', char, meta });
     else tokens.push({ type: 'unsupported', char });
@@ -821,26 +952,72 @@ function buildTextTokens(text) {
   return tokens;
 }
 
-function buildTextPages(text, pageSize = TEXT_PAGE_SIZE) {
-  const tokens = buildTextTokens(text);
-  const rawPages = [];
-  let current = [];
-  let count = 0;
-
-  for (const token of tokens) {
-    if (token.type === 'target') {
-      if (count >= pageSize) {
-        rawPages.push(current);
-        current = [];
-        count = 0;
-      }
-      current.push(token);
-      count += 1;
-    } else {
-      current.push(token);
-    }
+function splitNaturalParagraphs(text) {
+  const body = String(text ?? '');
+  const hasBlankLine = /\n[ \t]*\n/.test(body);
+  let parts;
+  if (hasBlankLine) {
+    parts = body.split(/(\n[ \t]*\n+)/);
+  } else if (body.includes('\n')) {
+    parts = body.split(/(\n+)/);
+  } else {
+    return body.match(/[^。！？；!?;]+[。！？；!?;]?/g) || [body];
   }
-  if (current.some((token) => token.type === 'target')) rawPages.push(current);
+  const chunks = [];
+  for (let index = 0; index < parts.length; index += 2) {
+    const paragraph = parts[index] || '';
+    const separator = parts[index + 1] || '';
+    const chunk = paragraph + separator;
+    if (chunk) chunks.push(chunk);
+  }
+  return chunks;
+}
+
+function buildTextPages(text, pageSize = TEXT_PAGE_SIZE, pageMode = 'natural', readings = []) {
+  const size = normalizeTextPageSize(pageSize);
+  const mode = normalizeTextPageMode(pageMode);
+  const readingsMap = buildReadingsMap(text, readings);
+  const rawPages = [];
+
+  if (mode === 'size') {
+    const tokens = buildTextTokens(text, readingsMap);
+    let current = [];
+    let count = 0;
+    for (const token of tokens) {
+      if (token.type === 'target') {
+        if (count >= size) {
+          rawPages.push(current);
+          current = [];
+          count = 0;
+        }
+        current.push(token);
+        count += 1;
+      } else {
+        current.push(token);
+      }
+    }
+    if (current.some((token) => token.type === 'target')) rawPages.push(current);
+  } else {
+    const chunks = splitNaturalParagraphs(text);
+    let current = [];
+    let count = 0;
+    let hanOffset = 0;
+    const finalize = () => {
+      if (current.some((token) => token.type === 'target')) rawPages.push(current);
+      current = [];
+      count = 0;
+    };
+    for (const chunk of chunks) {
+      const tokens = buildTextTokens(chunk, readingsMap, hanOffset);
+      const targets = tokens.filter((token) => token.type === 'target').length;
+      hanOffset += targets;
+      if (count > 0 && targets > 0 && count + targets > size) finalize();
+      current.push(...tokens);
+      count += targets;
+      if (count >= size) finalize();
+    }
+    finalize();
+  }
 
   return rawPages.map((pageTokens) => {
     const targets = pageTokens.filter((token) => token.type === 'target');
@@ -854,15 +1031,16 @@ function buildTextPages(text, pageSize = TEXT_PAGE_SIZE) {
   });
 }
 
-function buildTextData(text, pageSize = TEXT_PAGE_SIZE) {
-  const pages = buildTextPages(text, pageSize);
+function buildTextData(text, pageSize = TEXT_PAGE_SIZE, pageMode = 'natural', readings = []) {
+  const mode = normalizeTextPageMode(pageMode);
+  const safeReadings = Array.isArray(readings) ? readings : [];
+  const pages = buildTextPages(text, pageSize, mode, safeReadings);
+  const readingsMap = buildReadingsMap(text, safeReadings);
+  const allTokens = buildTextTokens(text, readingsMap);
   let targetCount = 0;
-  let unsupportedCount = 0;
   for (const page of pages) targetCount += page.targets.length;
-  for (const token of buildTextTokens(text)) {
-    if (token.type === 'unsupported') unsupportedCount += 1;
-  }
-  return { pages, targetCount, unsupportedCount, pageCount: pages.length };
+  const unsupportedCount = allTokens.filter((token) => token.type === 'unsupported').length;
+  return { pages, targetCount, unsupportedCount, pageCount: pages.length, pageMode: mode, readingCount: safeReadings.length };
 }
 
 function sanitizeCustomText(value) {
@@ -870,7 +1048,14 @@ function sanitizeCustomText(value) {
   const text = cleanText(value.text);
   if (!text) return null;
   const pageSize = normalizeTextPageSize(value.pageSize);
-  const data = buildTextData(text, pageSize);
+  const pageMode = normalizeTextPageMode(value.pageMode);
+  let readings = [];
+  try {
+    readings = normalizeReadings(value.readings, text);
+  } catch {
+    readings = [];
+  }
+  const data = buildTextData(text, pageSize, pageMode, readings);
   if (!data.pages.length || !data.targetCount) return null;
   const hintLevel = ['off', 'keys', 'keyboard'].includes(value.hintLevel)
     ? value.hintLevel
@@ -882,6 +1067,8 @@ function sanitizeCustomText(value) {
     sourceName: String(value.sourceName || '粘贴文本').slice(0, 120),
     pageIndex: clamp(Math.round(Number(value.pageIndex)) || 0, 0, Math.max(data.pages.length - 1, 0)),
     pageSize,
+    pageMode,
+    readings,
     pageSummary: Boolean(value.pageSummary),
     hintLevel,
     zen: Boolean(value.zen),
@@ -894,7 +1081,7 @@ function sanitizeCustomText(value) {
 
 function createTextSession(pageIndex = 0) {
   if (!state.customText?.text) return null;
-  const data = buildTextData(state.customText.text, state.customText.pageSize);
+  const data = buildTextData(state.customText.text, state.customText.pageSize, state.customText.pageMode, state.customText.readings);
   if (!data.pages.length) return null;
   const index = clamp(Math.round(Number(pageIndex)) || 0, 0, data.pages.length - 1);
   const page = data.pages[index];
@@ -951,6 +1138,7 @@ function inputKey(letter) {
   }
 
   session.correctKeys += 1;
+  session.typedKeys = `${session.typedKeys || ''}${key}`.slice(0, 2);
   playSound('click');
 
   if (position === 0) {
@@ -973,6 +1161,7 @@ function advanceChar() {
   }
   session.index += 1;
   session.keyIndex = 0;
+  session.typedKeys = '';
   session.currentCharErrors = 0;
 
   const next = session.chars[session.index];
@@ -1278,9 +1467,11 @@ function openResetDialog() {
 function resetProgress() {
   const settings = { ...state.settings };
   const books = Array.isArray(state.books) ? [...state.books] : [];
+  const articleOverrides = state.articleOverrides && typeof state.articleOverrides === 'object' ? { ...state.articleOverrides } : {};
   const fresh = defaultState();
   fresh.settings = settings;
   fresh.books = books;
+  fresh.articleOverrides = articleOverrides;
   Object.assign(state, fresh);
   levelId = 1;
   session = createSession(1);
@@ -1417,11 +1608,206 @@ function getTextDialogPageSize() {
   return normalizeTextPageSize(active?.dataset.textPageSize);
 }
 
+function getTextDialogPageMode() {
+  const active = $('#textPageModeGroup [data-text-page-mode].is-active');
+  return active?.dataset.textPageMode === 'size' ? 'size' : 'natural';
+}
+
+function updateReadingStatus(message) {
+  const status = $('#textReadingStatus');
+  if (!status) return;
+  if (typeof message === 'string') {
+    status.textContent = message;
+    return;
+  }
+  const count = textDraftReadings.length;
+  status.textContent = count ? `已启用 ${count} 处古音校正` : '未启用读音校正';
+}
+
 function getTextDialogHintLevel() {
   const active = $('#textHintLevelGroup [data-text-hint-level].is-active');
   return ['off', 'keys', 'keyboard'].includes(active?.dataset.textHintLevel)
     ? active.dataset.textHintLevel
     : (state.settings.hints ? 'keyboard' : 'off');
+}
+
+function articleOverrideKey(bookId, articleId) {
+  return `${bookId}::${articleId}`;
+}
+
+function getArticleContent(book, article) {
+  const override = state.articleOverrides?.[articleOverrideKey(book.id, article.id)];
+  if (override && typeof override.text === 'string' && override.text.trim()) {
+    return {
+      text: override.text,
+      readings: Array.isArray(override.readings) ? override.readings : [],
+      corrected: true,
+    };
+  }
+  return {
+    text: article.text,
+    readings: Array.isArray(article.readings) ? article.readings : [],
+    corrected: false,
+  };
+}
+
+function syncReadingsEditor() {
+  const input = $('#textReadingsInput');
+  const count = $('#textReadingsCount');
+  if (count) count.textContent = textDraftReadings.length ? `· ${textDraftReadings.length} 条` : '· 0 条';
+  if (!input) return;
+  if (document.activeElement === input) return;
+  const serial = textDraftReadings.map((item) => {
+    const row = { char: item.char, pinyin: item.pinyin };
+    if (item.context) row.context = item.context;
+    if (item.occurrence) row.occurrence = item.occurrence;
+    return row;
+  });
+  input.value = JSON.stringify(serial, null, 2);
+}
+
+function readReadingsEditor() {
+  const input = $('#textReadingsInput');
+  if (!input) return { readings: textDraftReadings };
+  const text = cleanText($('#textInput')?.value);
+  const rawValue = input.value.trim();
+  if (!rawValue) {
+    textDraftReadings = [];
+    updateReadingStatus();
+    return { readings: [] };
+  }
+  try {
+    const parsed = JSON.parse(rawValue);
+    const raw = Array.isArray(parsed) ? parsed : parsed?.readings;
+    if (!Array.isArray(raw)) throw new Error('读音校正应是数组，或包含 readings 数组。');
+    const readings = normalizeReadings(raw, text);
+    textDraftReadings = readings;
+    updateReadingStatus();
+    const count = $('#textReadingsCount');
+    if (count) count.textContent = readings.length ? `· ${readings.length} 条` : '· 0 条';
+    return { readings };
+  } catch (error) {
+    return { error: error instanceof SyntaxError ? '读音校正 JSON 格式错误。' : error.message };
+  }
+}
+
+function updateProofActions() {
+  const save = $('#textSaveArticle');
+  const restore = $('#textRestoreArticle');
+  const status = $('#textProofStatus');
+  if (!save || !restore) return;
+  const book = textDraftBook ? getBookById(textDraftBook.bookId) : null;
+  const article = book?.articles.find((item) => item.id === textDraftBook?.articleId);
+  if (!book || !article) {
+    save.hidden = true;
+    restore.hidden = true;
+    if (status) status.textContent = '';
+    return;
+  }
+  const override = state.articleOverrides?.[articleOverrideKey(book.id, article.id)];
+  save.hidden = false;
+  restore.hidden = !override;
+  if (status) status.textContent = override ? '当前篇目使用本机校对版' : '当前为书库原文';
+}
+
+function saveArticleDraft() {
+  const book = textDraftBook ? getBookById(textDraftBook.bookId) : null;
+  const article = book?.articles.find((item) => item.id === textDraftBook?.articleId);
+  if (!book || !article) return;
+  const textInput = $('#textInput');
+  const text = cleanText(textInput?.value);
+  if (!text) {
+    showToast('正文不能为空。', 'accent');
+    return;
+  }
+  const editor = readReadingsEditor();
+  if (editor.error) {
+    showToast(editor.error, 'accent');
+    return;
+  }
+  let data;
+  try {
+    const readings = normalizeReadings(editor.readings, text);
+    data = buildTextData(text, getTextDialogPageSize(), getTextDialogPageMode(), readings);
+    if (!data.targetCount) throw new Error('正文中没有可练习的汉字。');
+    state.articleOverrides[articleOverrideKey(book.id, article.id)] = {
+      text,
+      readings,
+      updatedAt: Date.now(),
+    };
+  } catch (error) {
+    showToast(error.message, 'accent');
+    return;
+  }
+  textDraftBook = {
+    bookId: book.id,
+    bookTitle: book.title,
+    articleId: article.id,
+    articleTitle: article.title,
+  };
+  textDraftSourceName = `《${book.title}》· ${article.title}`;
+  const sourceLabel = $('#textSourceName');
+  if (sourceLabel) sourceLabel.textContent = textDraftSourceName;
+  saveState();
+  populateArticleSelect(book.id, article.id);
+  updateProofActions();
+  updateTextValidation();
+  showToast(`已保存《${book.title}》· ${article.title} 的校对。`);
+}
+
+function restoreArticleDraft() {
+  const book = textDraftBook ? getBookById(textDraftBook.bookId) : null;
+  const article = book?.articles.find((item) => item.id === textDraftBook?.articleId);
+  if (!book || !article) return;
+  delete state.articleOverrides[articleOverrideKey(book.id, article.id)];
+  saveState();
+  populateArticleSelect(book.id, article.id);
+  loadBookArticleToDraft(book, article);
+  updateProofActions();
+  showToast('已恢复书库原文。');
+}
+
+function getCurrentBookArticle() {
+  if (!state.customText?.bookId || !state.customText?.articleId) return null;
+  const book = getBookById(state.customText.bookId);
+  if (!book) return null;
+  const index = book.articles.findIndex((article) => article.id === state.customText.articleId);
+  if (index < 0) return null;
+  return { book, article: book.articles[index], index };
+}
+
+function getNextArticleForCurrentText() {
+  const current = getCurrentBookArticle();
+  if (!current) return null;
+  const next = current.book.articles[current.index + 1];
+  if (!next) return null;
+  return { book: current.book, article: next };
+}
+
+function startNextArticle() {
+  const current = getCurrentBookArticle();
+  const next = getNextArticleForCurrentText();
+  if (!current || !next) {
+    showToast('已经是这本书的最后一篇了。', 'accent');
+    return;
+  }
+  const content = getArticleContent(next.book, next.article);
+  startTextPractice({
+    text: content.text,
+    sourceName: `《${next.book.title}》· ${next.article.title}`,
+    pageSize: state.customText.pageSize,
+    pageMode: state.customText.pageMode,
+    readings: content.readings,
+    pageSummary: Boolean(state.customText.pageSummary),
+    hintLevel: state.customText.hintLevel,
+    zen: Boolean(state.customText.zen),
+    pageIndex: 0,
+    bookId: next.book.id,
+    bookTitle: next.book.title,
+    articleId: next.article.id,
+    articleTitle: next.article.title,
+  });
+  showToast(`下一篇：《${next.article.title}》`);
 }
 
 function getAllBooks() {
@@ -1449,7 +1835,8 @@ function normalizeImportedBook(raw) {
     const text = cleanText(article.text);
     if (!articleTitle) throw new Error(`第 ${index + 1} 篇缺少标题 title。`);
     if (!text) throw new Error(`《${articleTitle}》缺少正文 text。`);
-    const data = buildTextData(text, TEXT_PAGE_SIZE);
+    const articleReadings = normalizeReadings(article.readings, text);
+    const data = buildTextData(text, TEXT_PAGE_SIZE, 'natural', articleReadings);
     if (!data.targetCount) throw new Error(`《${articleTitle}》没有可练习的汉字。`);
     totalChars += text.length;
     const baseArticleId = String(article.id || `article-${index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80);
@@ -1464,6 +1851,7 @@ function normalizeImportedBook(raw) {
       title: articleTitle,
       author: cleanText(article.author).slice(0, 80) || fileOrAuthorFallback(raw.author),
       source: cleanText(article.source).slice(0, 160),
+      readings: articleReadings,
       text,
     });
   });
@@ -1505,7 +1893,7 @@ function populateArticleSelect(bookId, selectedArticleId = '') {
   }
   select.disabled = false;
   select.innerHTML = '<option value="">选择篇目</option>' + book.articles.map((article) =>
-    `<option value="${escapeHTML(article.id)}">${escapeHTML(article.title)}${article.author ? ` · ${escapeHTML(article.author)}` : ''}</option>`
+    `<option value="${escapeHTML(article.id)}">${escapeHTML(article.title)}${article.author ? ` · ${escapeHTML(article.author)}` : ''}${state.articleOverrides?.[articleOverrideKey(book.id, article.id)] ? ' · 已校对' : ''}</option>`
   ).join('');
   select.value = book.articles.some((article) => article.id === selectedArticleId) ? selectedArticleId : '';
 }
@@ -1523,8 +1911,9 @@ function populateBookSelects(bookId = '', articleId = '') {
 
 function loadBookArticleToDraft(book, article) {
   if (!book || !article) return;
+  const content = getArticleContent(book, article);
   const textInput = $('#textInput');
-  if (textInput) textInput.value = article.text;
+  if (textInput) textInput.value = content.text;
   textDraftBook = {
     bookId: book.id,
     bookTitle: book.title,
@@ -1532,6 +1921,14 @@ function loadBookArticleToDraft(book, article) {
     articleTitle: article.title,
   };
   textDraftSourceName = `《${book.title}》· ${article.title}`;
+  try {
+    textDraftReadings = normalizeReadings(content.readings, content.text);
+  } catch {
+    textDraftReadings = [];
+  }
+  updateReadingStatus();
+  syncReadingsEditor();
+  updateProofActions();
   const sourceLabel = $('#textSourceName');
   if (sourceLabel) sourceLabel.textContent = textDraftSourceName;
   const status = $('#textBookStatus');
@@ -1541,6 +1938,10 @@ function loadBookArticleToDraft(book, article) {
 
 function clearDraftBookSelection() {
   textDraftBook = null;
+  textDraftReadings = [];
+  updateReadingStatus();
+  syncReadingsEditor();
+  updateProofActions();
   const bookSelect = $('#textBookSelect');
   const articleSelect = $('#textArticleSelect');
   if (bookSelect) bookSelect.value = '';
@@ -1587,6 +1988,35 @@ async function handleBookFile(file) {
   }
 }
 
+async function handleReadingFile(file) {
+  const status = $('#textReadingStatus');
+  if (!file) return;
+  if (file.size > 200 * 1024) {
+    if (status) status.textContent = '读音文件超过 200 KB。';
+    return;
+  }
+  const textInput = $('#textInput');
+  const text = cleanText(textInput?.value);
+  if (!text) {
+    if (status) status.textContent = '请先填入或上传正文，再上传读音校正。';
+    return;
+  }
+  try {
+    const parsed = JSON.parse(await file.text());
+    const raw = Array.isArray(parsed) ? parsed : parsed?.readings;
+    if (!Array.isArray(raw)) throw new Error('读音文件应是数组，或包含 readings 数组。');
+    textDraftReadings = normalizeReadings(raw, text);
+    updateReadingStatus(`已载入 ${textDraftReadings.length} 处读音校正`);
+    syncReadingsEditor();
+    updateTextValidation();
+    showToast(`已载入 ${textDraftReadings.length} 处读音校正。`);
+  } catch (error) {
+    const message = error instanceof SyntaxError ? '读音 JSON 解析失败。' : error.message;
+    if (status) status.textContent = message;
+    showToast(message, 'accent');
+  }
+}
+
 function openTextDialog() {
   pauseSession();
   saveState();
@@ -1617,9 +2047,14 @@ function openTextDialog() {
   const pageSummarySwitch = $('#textPageSummarySwitch');
   const hintLevel = state.customText?.hintLevel || (state.settings.hints ? 'keyboard' : 'off');
   setTextSegmented('textHintLevelGroup', 'data-text-hint-level', hintLevel);
+  setTextSegmented('textPageModeGroup', 'data-text-page-mode', state.customText?.pageMode === 'size' ? 'size' : 'natural');
   setTextSegmented('textPageSizeGroup', 'data-text-page-size', String(state.customText?.pageSize || TEXT_PAGE_SIZE));
+  textDraftReadings = Array.isArray(state.customText?.readings) ? state.customText.readings : [];
+  updateReadingStatus();
+  syncReadingsEditor();
+  updateProofActions();
   if (pageSummarySwitch) pageSummarySwitch.setAttribute('aria-checked', String(Boolean(state.customText?.pageSummary)));
-  if (zenSwitch) zenSwitch.setAttribute('aria-checked', String(Boolean(state.customText?.zen)));
+  if (zenSwitch) zenSwitch.setAttribute('aria-checked', String(state.customText ? Boolean(state.customText.zen) : true));
   const fileInput = $('#textFile');
   if (fileInput) fileInput.value = '';
   const resumeButton = $('#textResume');
@@ -1649,7 +2084,11 @@ function updateTextValidation() {
   if (!textInput || !validation) return;
   const text = cleanText(textInput.value);
   const pageSize = getTextDialogPageSize();
-  const data = buildTextData(text, pageSize);
+  const pageMode = getTextDialogPageMode();
+  const editor = readReadingsEditor();
+  const readings = editor.readings || [];
+  const readingError = editor.error || '';
+  const data = buildTextData(text, pageSize, pageMode, readings);
   let stateClass = 'is-ok';
   let message = '';
   let canStart = true;
@@ -1662,8 +2101,13 @@ function updateTextValidation() {
     stateClass = 'is-error';
     message = '没有找到可练习的汉字。当前字表覆盖前 9901 个汉字。';
     canStart = false;
+  } else if (readingError) {
+    stateClass = 'is-error';
+    message = `读音校正无效：${escapeHTML(readingError)}`;
+    canStart = false;
   } else {
-    message = `可练习 <b>${data.targetCount}</b> 汉字 · <b>${data.pageCount}</b> 页 · 每页 ${pageSize} 字`;
+    const pageCopy = pageMode === 'natural' ? `自然分段 · 目标每页 ${pageSize} 字` : `每页 ${pageSize} 字`;
+    message = `可练习 <b>${data.targetCount}</b> 汉字 · <b>${data.pageCount}</b> 页 · ${pageCopy}${readings.length ? ` · <b>${readings.length}</b> 处古音校正` : ''}`;
     if (data.unsupportedCount) {
       message += `<br><span class="text-validation-sub">另有 ${data.unsupportedCount} 个汉字不在前 9901 字表内，会保留显示但自动跳过。</span>`;
     }
@@ -1686,7 +2130,14 @@ function applyTextDialog() {
   const textInput = $('#textInput');
   const text = cleanText(textInput?.value);
   const pageSize = getTextDialogPageSize();
-  const data = buildTextData(text, pageSize);
+  const pageMode = getTextDialogPageMode();
+  const editor = readReadingsEditor();
+  if (editor.error) {
+    updateTextValidation();
+    return;
+  }
+  const readings = editor.readings || [];
+  const data = buildTextData(text, pageSize, pageMode, readings);
   if (!text || !data.targetCount) {
     updateTextValidation();
     return;
@@ -1703,6 +2154,8 @@ function applyTextDialog() {
     text,
     sourceName: textDraftSourceName || '粘贴文本',
     pageSize,
+    pageMode,
+    readings,
     pageSummary,
     hintLevel,
     zen,
@@ -1772,10 +2225,11 @@ function initTextDialog() {
   if (textInput) {
     textInput.addEventListener('input', scheduleTextValidation);
     textInput.addEventListener('paste', () => {
-      textDraftSourceName = '粘贴文本';
-      clearDraftBookSelection();
-      const sourceLabel = $('#textSourceName');
-      if (sourceLabel) sourceLabel.textContent = '粘贴文本';
+      if (!textDraftBook) {
+        textDraftSourceName = '粘贴文本';
+        const sourceLabel = $('#textSourceName');
+        if (sourceLabel) sourceLabel.textContent = '粘贴文本';
+      }
     });
   }
   if ($('#textUploadButton') && fileInput) {
@@ -1795,6 +2249,7 @@ function initTextDialog() {
     bookSelect.addEventListener('change', () => {
       textDraftBook = null;
       populateArticleSelect(bookSelect.value);
+      updateProofActions();
       const status = $('#textBookStatus');
       const book = getBookById(bookSelect.value);
       if (status) status.textContent = book ? `《${book.title}》· ${book.articles.length} 篇 · 请选择篇目` : '';
@@ -1811,6 +2266,7 @@ function initTextDialog() {
         loadBookArticleToDraft(book, article);
       } else {
         textDraftBook = null;
+        updateProofActions();
         textDraftSourceName = '自定义文本';
         const sourceLabel = $('#textSourceName');
         if (sourceLabel) sourceLabel.textContent = '自定义文本';
@@ -1847,6 +2303,32 @@ function initTextDialog() {
       updateTextValidation();
     });
   });
+  $$('#textPageModeGroup [data-text-page-mode]').forEach((button) => {
+    button.addEventListener('click', () => {
+      setTextSegmented('textPageModeGroup', 'data-text-page-mode', button.dataset.textPageMode);
+      updateTextValidation();
+    });
+  });
+  const readingFile = $('#textReadingFile');
+  if ($('#textImportReading') && readingFile) {
+    $('#textImportReading').addEventListener('click', () => readingFile.click());
+  }
+  if (readingFile) {
+    readingFile.addEventListener('change', () => {
+      const file = readingFile.files?.[0];
+      if (file) handleReadingFile(file);
+      readingFile.value = '';
+    });
+  }
+  if ($('#textSaveArticle')) $('#textSaveArticle').addEventListener('click', saveArticleDraft);
+  if ($('#textRestoreArticle')) $('#textRestoreArticle').addEventListener('click', restoreArticleDraft);
+  let readingsTimer = null;
+  if ($('#textReadingsInput')) {
+    $('#textReadingsInput').addEventListener('input', () => {
+      window.clearTimeout(readingsTimer);
+      readingsTimer = window.setTimeout(updateTextValidation, 280);
+    });
+  }
   ['#textPageSummarySwitch', '#textZenSwitch'].forEach((selector) => {
     const button = $(selector);
     if (!button) return;
@@ -2457,7 +2939,18 @@ function syncPractice() {
   if ($('#charCaption')) $('#charCaption').textContent = hasRank ? `第 ${session.index + 1} 个 · 字频 #${pad3(char.rank)}` : `第 ${session.index + 1} 个 · 古文补充`;
   if (focusChar) focusChar.textContent = char.char;
   if ($('#pinyinText')) $('#pinyinText').textContent = formatPinyinDisplay(displayPinyin);
-  if ($('#spellCode')) $('#spellCode').textContent = hintsOn() ? code : '· ·';
+  if ($('#spellCode')) {
+    const zenMode = document.body.classList.contains('zen-mode');
+    if (zenMode) {
+      const typed = session.typedKeys || '';
+      $('#spellCode').innerHTML = [0, 1].map((slot) => {
+        const value = typed[slot] || (hintsOn() ? code[slot] : '·');
+        return `<span class="zen-key-slot ${typed[slot] ? 'is-typed' : ''}">${value}</span>`;
+      }).join('');
+    } else {
+      $('#spellCode').textContent = hintsOn() ? code : '· ·';
+    }
+  }
   if (progressFill) progressFill.style.width = `${(session.index / session.chars.length) * 100}%`;
   if (timer) timer.textContent = formatDuration(getElapsed());
 
@@ -2494,6 +2987,11 @@ function syncPractice() {
   });
 
   if ($('#slotPreviewText')) $('#slotPreviewText').textContent = formatPinyinDisplay(displayPinyin);
+  if ($('#zenInitialLabel')) $('#zenInitialLabel').textContent = initial ? '声母' : '首键';
+  if ($('#zenInitialValue')) $('#zenInitialValue').textContent = initial || '∅';
+  if ($('#zenFinalValue')) $('#zenFinalValue').textContent = finalDisplay || '∅';
+  if ($('#zenInitialKey')) $('#zenInitialKey').textContent = code[0];
+  if ($('#zenFinalKey')) $('#zenFinalKey').textContent = code[1];
 
   const hint = $('#typingHint');
   if (hint) {
@@ -2583,13 +3081,19 @@ function renderTextPracticeView() {
   const nextDisabled = session.textPageIndex >= pageCount - 1;
   const textHintLevel = textHintLevelNow();
   const textHints = textHintLevel !== 'off';
+  const textPageMode = state.customText?.pageMode === 'size' ? 'size' : 'natural';
+  const textPageSize = state.customText?.pageSize || TEXT_PAGE_SIZE;
+  const textReadingCount = state.customText?.readings?.length || 0;
+  const pageModeCopy = textPageMode === 'natural'
+    ? '按原文自然段组合分页，不切断完整段落'
+    : `每 ${textPageSize} 字分为一页`;
 
   return `
     ${renderPageHead({
       eyebrow: '自 定 义 文 本 · CUSTOM TEXT',
       title: '文本练习',
       levelTitle: `第 ${pageNumber} / ${pageCount} 页`,
-      description: `按原文本顺序练习其中的汉字；标点保留显示但不参与输入，字表外汉字自动跳过。每 ${state.customText?.pageSize || TEXT_PAGE_SIZE} 字分为一页。`,
+      description: `按原文本顺序练习其中的汉字；标点保留显示但不参与输入，字表外汉字自动跳过。${pageModeCopy}${textReadingCount ? `，已启用 ${textReadingCount} 处古音校正` : ''}。`,
       routeIcon: 'fileText',
       routeStrong: `${pageNumber} / ${pageCount} 页`,
       routeSmall: `${sourceName} · 全文 ${session.textTotalTargets} 字`,
@@ -2671,6 +3175,7 @@ function renderTextPracticeView() {
           <button class="action-button" type="button" data-action="restart">${icon('refresh')}重新开始</button>
           <button class="action-button" type="button" data-action="skip">${icon('skip')}跳过此字</button>
           <button class="action-button" type="button" data-action="text-settings">${icon('fileText')}更换文本</button>
+          ${getNextArticleForCurrentText() ? `<button class="action-button" type="button" data-action="next-article">${icon('chevron')}下一篇</button>` : ''}
           <button class="action-button" type="button" data-action="toggle-text-zen">${icon('spark')}Zen</button>
           <span class="action-spacer"></span>
           <button class="action-button ${state.settings.sound ? 'is-on' : ''}" type="button" data-action="sound">
@@ -2715,6 +3220,10 @@ function renderTextPracticeView() {
             <div><strong>全文</strong><small>${sourceName}</small></div>
             <span>${session.textTotalTargets} 字</span>
           </div>
+          <div class="level-brief">
+            <div><strong>分页</strong><small>${textPageMode === 'natural' ? '自然分段' : `按字数 · 每页 ${textPageSize}`}</small></div>
+            <span>${textReadingCount ? `古音 ${textReadingCount}` : ''}</span>
+          </div>
           <button class="text-button rail-text-action" type="button" data-action="text-settings">${icon('fileText')}更换文本</button>
         </div>
       </aside>
@@ -2737,6 +3246,8 @@ function renderZenTextPractice() {
         </div>
         <div class="zen-top-actions">
           <span class="zen-source">${sourceName} · 第 ${pageNumber} / ${pageCount} 页</span>
+          ${getNextArticleForCurrentText() ? `<button class="zen-button" type="button" data-action="next-article">下一篇 ${icon('arrow')}</button>` : ''}
+          <button class="zen-button" type="button" data-action="sound">${icon(state.settings.sound ? 'volume' : 'volumeOff')}${state.settings.sound ? '声音开' : '声音关'}</button>
           <button class="zen-button" type="button" data-action="hints">${icon(textHints ? 'eye' : 'eyeOff')}提示 · ${textHintLabel(textHintLevel)}</button>
           <button class="zen-button" type="button" data-action="toggle-text-zen">退出 Zen</button>
         </div>
@@ -2749,8 +3260,16 @@ function renderZenTextPractice() {
           <div class="zen-code">
             <div><span id="pinyinText">de</span><span id="spellCode">DE</span></div>
             <div class="zen-hint" id="typingHint">按 <kbd class="hint-key">D</kbd> 开始</div>
+            ${textHintLevel === 'keys' ? `<div class="zen-key-breakdown" id="zenKeyBreakdown">
+              <div class="zen-key-piece"><span id="zenInitialLabel">声母</span><b id="zenInitialValue">d</b><i>→</i><kbd id="zenInitialKey">D</kbd></div>
+              <div class="zen-key-piece"><span>韵母</span><b id="zenFinalValue">e</b><i>→</i><kbd id="zenFinalKey">E</kbd></div>
+            </div>` : ''}
           </div>
         </div>
+        ${textHintLevel === 'keyboard' ? `<div class="zen-keyboard-panel">
+          <div class="zen-keyboard-head"><span>小鹤双拼键盘 · 下一键高亮</span><span>可点击</span></div>
+          <div class="keyboard zen-keyboard" id="practiceKeyboard">${keyboardHTML('zen')}</div>
+        </div>` : ''}
         <div class="zen-progress-track"><i id="progressFill"></i></div>
         <div class="zen-stats">
           <span id="timer">0:00</span>
@@ -2797,12 +3316,15 @@ function renderFinishView() {
     const sourceName = escapeHTML(session.textSourceName || '粘贴文本');
     const complete = Boolean(session.textComplete);
     const nextPageIndex = session.nextTextPage ?? pageNumber;
-    const textData = state.customText?.text ? buildTextData(state.customText.text, state.customText.pageSize) : null;
+    const textData = state.customText?.text ? buildTextData(state.customText.text, state.customText.pageSize, state.customText.pageMode, state.customText.readings) : null;
     const nextPage = !complete && textData?.pages[nextPageIndex] ? textData.pages[nextPageIndex] : null;
 
     headTitle = '文本练习';
     headLevelTitle = `第 ${pageNumber} / ${pageCount} 页`;
-    headDescription = `本页 ${session.chars.length} 个汉字已完成。文本按每 ${state.customText?.pageSize || TEXT_PAGE_SIZE} 字一页拆分，标点不参与输入。`;
+    const finishPageMode = state.customText?.pageMode === 'size' ? 'size' : 'natural';
+    const finishPageSize = state.customText?.pageSize || TEXT_PAGE_SIZE;
+    const finishReadings = state.customText?.readings?.length || 0;
+    headDescription = `本页 ${session.chars.length} 个汉字已完成。${finishPageMode === 'natural' ? '按自然段组合分页' : `按每 ${finishPageSize} 字一页拆分`}，标点不参与输入${finishReadings ? `；含 ${finishReadings} 处古音校正` : ''}。`;
     routeStrong = `${pageNumber} / ${pageCount} 页`;
     routeSmall = `${sourceName} · ${session.textTotalTargets} 字`;
     finishTopline = `TEXT · PAGE ${pageNumber}/${pageCount} · CLEARED`;
@@ -2817,8 +3339,12 @@ function renderFinishView() {
       previewLabel = '下一页预览';
       previewChars = nextPage.targets.slice(0, 9).map((item) => item);
     }
+    const nextArticleButton = getNextArticleForCurrentText()
+      ? `<button class="button ghost" type="button" data-action="next-article">下一篇 ${icon('arrow')}</button>`
+      : '';
     actions = complete
       ? `<button class="button primary" type="button" data-action="text-restart">重新练习 ${icon('refresh')}</button>
+         ${nextArticleButton}
          <button class="button ghost" type="button" data-action="text-settings">换一段文本</button>
          <button class="text-button" type="button" data-action="view-stats">${icon('stats')}查看学习数据</button>`
       : `<button class="button primary" type="button" data-action="text-next">下一页 ${icon('arrow')}</button>
@@ -3797,6 +4323,8 @@ function handleAppClick(event) {
       }
     } else if (action === 'toggle-text-zen') {
       toggleTextZen();
+    } else if (action === 'next-article') {
+      startNextArticle();
     } else if (action === 'toggle-text-pagesummary') {
       if (session?.mode === 'text' && state.customText) {
         state.customText.pageSummary = !state.customText.pageSummary;

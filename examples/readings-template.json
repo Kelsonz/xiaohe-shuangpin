@@ -1,0 +1,19 @@
+{
+  "readings": [
+    {
+      "char": "说",
+      "pinyin": "yuè",
+      "context": "秦伯说"
+    },
+    {
+      "char": "乘",
+      "pinyin": "shèng",
+      "context": "具卒乘"
+    },
+    {
+      "char": "共",
+      "pinyin": "gōng",
+      "context": "共其乏困"
+    }
+  ]
+}

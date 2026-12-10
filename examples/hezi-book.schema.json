@@ -3,28 +3,103 @@
   "$id": "https://kelsonz.github.io/xiaohe-shuangpin/examples/hezi-book.schema.json",
   "title": "鹤字书库标准格式",
   "type": "object",
-  "required": ["format", "title", "articles"],
+  "required": [
+    "format",
+    "title",
+    "articles"
+  ],
   "properties": {
-    "format": { "const": "hezi.book" },
-    "version": { "type": "integer", "const": 1 },
-    "id": { "type": "string" },
-    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
-    "author": { "type": "string", "maxLength": 120 },
-    "source": { "type": "string", "maxLength": 160 },
-    "description": { "type": "string", "maxLength": 300 },
+    "format": {
+      "const": "hezi.book"
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "author": {
+      "type": "string",
+      "maxLength": 120
+    },
+    "source": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 300
+    },
     "articles": {
       "type": "array",
       "minItems": 1,
       "maxItems": 500,
       "items": {
         "type": "object",
-        "required": ["title", "text"],
+        "required": [
+          "title",
+          "text"
+        ],
         "properties": {
-          "id": { "type": "string" },
-          "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-          "author": { "type": "string", "maxLength": 80 },
-          "source": { "type": "string", "maxLength": 160 },
-          "text": { "type": "string", "minLength": 1 }
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "author": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "readings": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "required": [
+                "char"
+              ],
+              "properties": {
+                "char": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1
+                },
+                "pinyin": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z]{2}$"
+                },
+                "context": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "occurrence": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": true
+            }
+          }
         },
         "additionalProperties": true
       }
